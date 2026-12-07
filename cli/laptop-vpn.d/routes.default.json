@@ -15,10 +15,53 @@
     },
     {
       "name": "Claude",
-      "route": "cisco",
-      "without_cisco": "vpn",
-      "note": "Through Cisco when it is connected; without Cisco, Claude refuses Iranian IPs, so it goes through the VPN.",
-      "domains": ["claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com"]
+      "route": "vpn",
+      "domains": [
+        "claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com", "claudemcpcontent.com",
+        "claude.site", "claude.app", "claude.dev", "claude.new", "clau.de",
+        "anthropic.dev", "claude-staging.ai", "anthropic.team",
+        "claudeacademy.com", "chatbotclaude.com", "claudepages.dev", "claudestudio.com",
+        "claudemcpclient.com", "ant.dev", "antspace.dev",
+        "anthropic.auth0.com", "anthropic-com.ghost.io", "anthropic.com.cdn.cloudflare.net",
+        "servd-anthropic-website.b-cdn.net",
+        "intercom.io", "intercomcdn.com", "intercomassets.com", "intercom-messenger.com",
+        "hcaptcha.com", "challenges.cloudflare.com", "withpersona.com", "yoti.com",
+        "r.stripe.com", "siftscience.com", "fcmtoken.googleapis.com",
+        "statsigapi.net", "usefathom.com",
+        "growthbook.io",
+        "us5.datadoghq.com", "http-intake.logs.us5.datadoghq.com", "http-intake.logs.datadoghq.com",
+        "http-intake.logs.datadoghq.eu", "browser-intake-us5.datadoghq.com",
+        "browser-intake-us3.datadoghq.com", "browser-intake-ap1.datadoghq.com",
+        "browser-intake-ap2.datadoghq.com", "browser-intake-datadoghq.com",
+        "browser-intake-datadoghq.eu", "browser-intake-ddog-gov.com",
+        "us.sentry.io", "o1158394.ingest.us.sentry.io"
+      ],
+      "hosts": [
+        "34.8.0.0/16", "160.79.104.0/21", "153.61.208.0/20", "153.61.224.0/22"
+      ]
+    },
+    {
+      "name": "Antigravity",
+      "route": "vpn",
+      "domains": [
+        "antigravity.google", "antigravity.google.com",
+        "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
+        "antigravity-ide-auto-updater-974169037036.us-central1.run.app",
+        "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
+        "autopush-cloudcode-pa.sandbox.googleapis.com",
+        "preprod-daily-cloudcode-pa.sandbox.googleapis.com",
+        "aiplatform.googleapis.com", "generativelanguage.googleapis.com",
+        "alkalimakersuiteapplets.pa.googleapis.com",
+        "aicode.googleapis.com", "businessaicode.googleapis.com",
+        "autopush-aicode.sandbox.googleapis.com", "preprod-aicode.sandbox.googleapis.com",
+        "play.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com",
+        "cloudshell.googleusercontent.com", "cloudworkstations.googleusercontent.com",
+        "*.cloudworkstations.dev",
+        "aistudio.google.com", "accounts.google.com", "oauth2.googleapis.com",
+        "oauth2.mtls.googleapis.com", "www.googleapis.com", "www.gstatic.com",
+        "fonts.gstatic.com", "safebrowsing.googleapis.com", "www.google.com",
+        "ogs.google.com", "chat.google.com"
+      ]
     },
     {
       "name": "Iranian sites",

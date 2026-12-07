@@ -14,19 +14,144 @@ macOS 14 به بالا، Apple Silicon و Intel.
 
 ## فهرست
 
-1. [نصب سریع (فقط اپ)](#نصب-سریع)
-2. [ساختن از سورس](#ساختن-از-سورس)
-3. [چطور کار می‌کند](#چطور-کار-میکند)
-4. [ساختار repo](#ساختار-repo)
-5. [فایل‌های تنظیمات و وضعیت](#فایلهای-تنظیمات-و-وضعیت)
-6. [توسعه: اجرا، تست، اسکرین‌شات](#توسعه)
-7. [چطور تغییرش بدهم](#چطور-تغییرش-بدهم)
-8. [Grafana](#grafana)
-9. [امنیت و حریم خصوصی](#امنیت-و-حریم-خصوصی)
+1. [راه‌اندازی روی مک، قدم‌به‌قدم](#راهاندازی-روی-مک)
+2. [نصب سریع (فقط اپ)](#نصب-سریع)
+3. [ساختن از سورس](#ساختن-از-سورس)
+4. [چطور کار می‌کند](#چطور-کار-میکند)
+5. [ساختار repo](#ساختار-repo)
+6. [فایل‌های تنظیمات و وضعیت](#فایلهای-تنظیمات-و-وضعیت)
+7. [توسعه: اجرا، تست، اسکرین‌شات](#توسعه)
+8. [چطور تغییرش بدهم](#چطور-تغییرش-بدهم)
+9. [Grafana](#grafana)
+10. [امنیت و حریم خصوصی](#امنیت-و-حریم-خصوصی)
 
 راهنمای کامل دستور `vpn`: [`docs/LAPTOP-VPN.md`](docs/LAPTOP-VPN.md).
 
 ---
+
+## راهاندازی روی مک
+
+این بخش برای کسی است که repo را تازه گرفته و می‌خواهد گذر را روی مک خودش راه بیندازد.
+
+### چه چیزهایی لازم است
+
+| چیز | توضیح |
+|---|---|
+| macOS 14 (Sonoma) یا جدیدتر | Apple Silicon یا Intel |
+| Command Line Tools | `xcode-select --install`. Xcode کامل لازم نیست. |
+| Swift 6.1 یا جدیدتر | با Command Line Tools می‌آید. چک: `swift --version` |
+| یک سرور خروج | یکی از این‌ها: **سرور SSH** (آدرس، پورت، کاربر و رمز) یا **لینک V2Ray** (`vless://`، `vmess://`، `trojan://`، `ss://`)، **لینک اشتراک** یا QR |
+| دسترسی به GitHub در اولین build | `scripts/fetch-xray.sh` باینری Xray را از release ِ GitHub دانلود و با `Resources/xray.lock` چک می‌کند. |
+
+### ۱. گرفتن repo
+
+```bash
+xcode-select --install          # اگر قبلاً نصب نشده
+git clone https://github.com/mrbadri/gozar.git
+cd gozar
+```
+
+### ۲. ساختن و نصب
+
+```bash
+scripts/install.sh
+```
+
+این دستور:
+- `build/Gozar.app` را می‌سازد (universal، با امضای ad-hoc)،
+- اپ را در `~/Applications/Gozar.app` نصب می‌کند،
+- `~/.local/bin/vpn-router` را به مسیریاب داخل اپ لینک می‌کند.
+
+اولین build چند دقیقه طول می‌کشد. اگر GitHub از شبکه‌ات باز نمی‌شود، با یک proxy ِ موقت اجرا کن (curl متغیر `https_proxy` را می‌خواند):
+
+```bash
+https_proxy=http://127.0.0.1:<port> scripts/install.sh
+```
+
+Xray بعد از اولین دانلود در `.build/xray` می‌ماند و دوباره دانلود نمی‌شود.
+
+### ۳. باز کردن اپ و راه‌اندازی
+
+```bash
+open ~/Applications/Gozar.app
+```
+
+- اگر macOS اجازه نداد، در Finder روی اپ **راست‌کلیک ← Open** بزن. اپ امضای Developer ID ندارد.
+- راه‌اندازی ۵ مرحله‌ای باز می‌شود: سرور را وارد کن (لینک، اشتراک، QR یا اطلاعات SSH)، «آزمایش» را بزن و بعد «وصل شو».
+- اگر macOS برای Keychain پرسید، **Always Allow** را بزن. رمز SSH فقط در Keychain نگه داشته می‌شود.
+- قبل از وصل شدن، فیلترشکن‌های دیگر (Clash، v2rayN، …) را خاموش کن. همه proxy ِ سیستم را عوض می‌کنند.
+
+### ۴. (اختیاری) دستور `vpn` در ترمینال
+
+می‌توانی از مرحلهٔ راه‌اندازی ِ اپ نصبش کنی، یا دستی (از پوشهٔ `gozar`):
+
+```bash
+mkdir -p ~/.local/bin
+ln -sf "$PWD/cli/laptop-vpn.sh" ~/.local/bin/vpn
+vpn completion                  # Tab برای zsh؛ بعد ترمینال تازه باز کن
+vpn help
+```
+
+اگر `vpn` پیدا نشد، `~/.local/bin` را به `PATH` اضافه کن (`~/.zshrc`):
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### ۵. چک کردن
+
+```bash
+vpn                             # وضعیت: اتصال، مسیریاب، IP ِ خروجی
+vpn check youtube.com           # این سایت از کدام راه می‌رود
+```
+
+یا در اپ، صفحهٔ «زنده» را ببین.
+
+### ۶. (اختیاری) کنترل از Claude و agentها با MCP
+
+```bash
+scripts/install-mcp.sh          # gozar-mcp را در Claude Code ثبت می‌کند
+scripts/install-mcp.sh --print  # فقط تنظیمات برای agentهای دیگر
+```
+
+skill ِ همراهش در `skills/gozar/` است.
+
+### ۷. (اختیاری) Kill Switch برای Claude Code و Antigravity
+
+`scripts/claude-guard/` و `scripts/antigravity-guard/` یک wrapper نصب می‌کنند که CLI را فقط از راه VPN و با Kill Switch اجرا می‌کند. قبل از نصب [`docs/CLAUDE-VPN.md`](docs/CLAUDE-VPN.md) و [`docs/ANTIGRAVITY-VPN.md`](docs/ANTIGRAVITY-VPN.md) را بخوان: این wrapperها برای یک مک مشخص نوشته شده‌اند (مثلاً مسیر پوشهٔ محافظت‌شده در `scripts/claude-guard/claude-wrapper.sh`) و احتمالاً باید آن‌ها را برای خودت تغییر بدهی.
+
+### به‌روزرسانی
+
+```bash
+git pull
+scripts/install.sh
+```
+
+تنظیمات و سرورها در `~/.config/laptop-vpn/` می‌مانند.
+
+### حذف کامل
+
+```bash
+vpn off                                       # proxy ِ سیستم را برمی‌گرداند
+rm -rf ~/Applications/Gozar.app
+rm -f ~/.local/bin/vpn ~/.local/bin/vpn-router
+rm -rf ~/.config/laptop-vpn                   # تنظیمات، سرورها و لاگ‌ها
+security delete-generic-password -s gozar-ssh 2>/dev/null
+security delete-generic-password -s gozar-grafana 2>/dev/null
+security delete-generic-password -s vpnuser-relay 2>/dev/null
+```
+
+### مشکل‌های رایج
+
+| مشکل | راه حل |
+|---|---|
+| `swift: command not found` | `xcode-select --install` |
+| build در دانلود Xray خطا می‌دهد | GitHub بسته است. با `https_proxy=…` اجرا کن (مرحلهٔ ۲). |
+| «Gozar can't be opened» | راست‌کلیک ← Open، یا System Settings ← Privacy & Security ← Open Anyway |
+| اپ وصل است ولی سایت‌ها باز نمی‌شوند | فیلترشکن دیگری روشن نباشد؛ `vpn` را بزن و پیام خطا را ببین؛ راهنمای کامل: `vpn docs` |
+| `STOPPED: wrong password` | `vpn forget` و بعد `vpn on` با رمز درست |
+
+راهنمای کامل دستور `vpn` و رفع خطاها: [`docs/LAPTOP-VPN.md`](docs/LAPTOP-VPN.md).
 
 ## نصب سریع
 
@@ -114,19 +239,27 @@ Sources/
     Router/             پروتکل SOCKS، HTTP، متریک‌ها (قابل تست)
     Conf/               پیاده‌سازی gozarctl: routes، connection، exits، لینک‌ها، اشتراک، آزمایش
     App/                منطق قابل تست ِ اپ: Fmt، پاسخ Grafana، QR، ساخت دستور «افزودن سایت»
+  GozarMCPKit/          سرور MCP (ابزارهای gozar_* برای agentها)
+  gozar-mcp/            برنامهٔ سرور MCP
   vpn-router/           برنامهٔ مسیریاب
   gozarctl/             برنامهٔ تنظیمات
   Gozar/                اپ SwiftUI (صفحه‌ها، Theme، Strings، DemoData، Snapshots)
 Tests/
   GozarCoreTests/       Swift Testing (نه XCTest)
+  GozarMCPKitTests/     تست‌های سرور MCP
   fixtures/             لینک‌ها، routes نمونه، SOCKS ِ ساختگی، Grafana ِ ضبط‌شده
 cli/
   laptop-vpn.sh         دستور vpn
   laptop-vpn.d/         پیش‌فرض‌ها، schemaها، completion، vpnconf.py و sitedomains.py (مرجع و ابزار اختیاری)، tests/
 Resources/              Info.plist، آیکن، فونت وزیرمتن (OFL)، gozar-askpass، xray.lock
-scripts/                build-app.sh، install.sh، fetch-xray.sh، e2e.sh
+scripts/                build-app.sh، install.sh، install-mcp.sh، fetch-xray.sh، e2e.sh
+  claude-guard/         wrapper ِ Kill Switch برای Claude Code
+  antigravity-guard/    wrapper ِ Kill Switch برای Antigravity CLI (agy)
+skills/gozar/           skill ِ agent برای ابزارهای MCP
 docs/
   LAPTOP-VPN.md         راهنمای کامل دستور vpn (فارسی)
+  CLAUDE-VPN.md         Kill Switch و wrapper ِ Claude Code
+  ANTIGRAVITY-VPN.md    wrapper ِ Antigravity CLI
   design/               PLAN.md و PLAN2.md: قرارداد ساخت مرحلهٔ ۱ و ۲
 ```
 
@@ -146,7 +279,7 @@ docs/
 | `proxy-before` | تنظیمات قبلی ِ proxy ِ سیستم، که `vpn off` برمی‌گرداند |
 
 **رمزها:**
-- رمز SSH در Keychain است، سرویس `phonevpn-relay` (سرور مهاجرت‌شدهٔ `relay`) یا `gozar-ssh` (بقیه).
+- رمز SSH در Keychain است، سرویس `vpnuser-relay` (سرور مهاجرت‌شدهٔ `relay`) یا `gozar-ssh` (بقیه).
 - توکن Grafana در Keychain است، سرویس `gozar-grafana`.
 
 ## توسعه

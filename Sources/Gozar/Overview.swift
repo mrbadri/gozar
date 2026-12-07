@@ -3,8 +3,129 @@ import SwiftUI
 
 struct Overview: View {
     let app: AppModel
+    @Environment(\.isCompactWindow) private var compact
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.toggleWindowExpand) private var toggleExpand
+    @Environment(\.openAddSite) private var openAddSite
 
     var body: some View {
+        if compact {
+            compactOverview
+        } else {
+            expandedOverview
+        }
+    }
+
+    private var compactOverview: some View {
+        VStack(spacing: 14) {
+            compactTopBar
+            if app.on && !app.connecting {
+                ConnectionTimerText(since: app.connectedSince, snapshot: app.snapshot)
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            } else {
+                Color.clear
+                    .frame(height: 31)
+                    .accessibilityHidden(true)
+            }
+            HStack(spacing: 10) {
+                CompactStatPill(title: L.upload, symbol: "arrow.up", value: app.totals.rateUp)
+                CompactStatPill(title: L.download, symbol: "arrow.down", value: app.totals.rateDown)
+            }
+            Spacer(minLength: 4)
+            ConnectSwitch(app: app, orbital: true)
+            Spacer(minLength: 4)
+            CompactServerPill(app: app)
+            if let message = app.tunnelRecoveryMessage {
+                tunnelRecoveryNotice(message)
+            } else if let ready = app.router?.protectionReady {
+                HStack(spacing: 7) {
+                    Image(systemName: ready ? "lock.shield.fill" : "lock.shield")
+                        .foregroundStyle(ready ? Theme.good : Theme.failed)
+                    Text(L.guardTitle)
+                        .foregroundStyle(.secondary)
+                    Text(ready ? L.guardOpen : L.guardClosed)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(ready ? Theme.good : Theme.failed)
+                    if let port = app.guardInfo?.port {
+                        Text("·").foregroundStyle(.tertiary)
+                        Text("پورت \(port)")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .font(Theme.type(.caption2))
+                .padding(.horizontal, 11)
+                .frame(height: 27)
+                .background(Color.primary.opacity(0.05), in: Capsule())
+                .overlay { Capsule().strokeBorder(Color.primary.opacity(0.08)) }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(L.guardTitle + " · " + (ready ? L.guardOpen : L.guardClosed))
+            }
+            if let error = app.vpn.stopped ?? app.statusFailure, !app.on {
+                Text(error)
+                    .font(Theme.type(.caption))
+                    .foregroundStyle(Theme.failed)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 10)
+        .padding(.bottom, 92)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(reduceMotion ? nil : Theme.motion, value: app.on)
+    }
+
+    private var compactTopBar: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(Theme.hex(0x1B1B21))
+                    .frame(width: 36, height: 36)
+                    .overlay { Circle().strokeBorder(.white.opacity(0.08)) }
+                Image(systemName: app.connecting ? "shield" : app.problem ? "exclamationmark.shield.fill" : app.on ? "checkmark.shield.fill" : "shield.slash.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(app.connecting ? Theme.vpn : app.problem ? Theme.cisco : app.on ? Theme.good : .secondary)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(L.connectionStatus)
+                    .font(Theme.type(.caption2))
+                    .foregroundStyle(.secondary)
+                Text(app.connecting ? L.connecting : app.problem ? L.problem : app.on ? L.connected : L.disconnected)
+                    .font(Theme.type(.callout, .bold))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            Button(action: openAddSite) {
+                Image(systemName: "plus")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.hex(0x1B1B21), in: Circle())
+                    .overlay { Circle().strokeBorder(.white.opacity(0.09)) }
+            }
+            .buttonStyle(.plain)
+            .help(L.addSite)
+            .accessibilityLabel(L.addSite)
+
+            Button(action: toggleExpand) {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 11, weight: .bold))
+                    Text(L.expandWindow)
+                        .font(Theme.type(.caption, .bold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(height: 34)
+                .background(Theme.gradient, in: Capsule())
+                .shadow(color: Theme.vpn.opacity(0.35), radius: 10, y: 3)
+            }
+            .buttonStyle(.plain)
+            .help(L.expandWindow)
+            .accessibilityLabel(L.expandWindow)
+        }
+    }
+
+    private var expandedOverview: some View {
         ScreenPage(screen: .overview) {
             if let router = app.router {
                 Label { Technical("v\(router.version)") } icon: { Image(systemName: "point.3.connected.trianglepath.dotted") }
@@ -15,8 +136,12 @@ struct Overview: View {
         } content: {
             PageScroll(spacing: 11) {
                 Card(padding: 12) { hero }
+                if let message = app.tunnelRecoveryMessage {
+                    Card(padding: 12) { tunnelRecoveryNotice(message) }
+                }
                 if app.router != nil {
                     Card(padding: 12) { ChainView(app: app) }
+                    Card(padding: 12) { GuardCard(app: app) }
                     traffic
                     Card(padding: 12) { top }
                     if let error = app.router?.rulesError { errorNotice(error) }
@@ -29,6 +154,25 @@ struct Overview: View {
                 ForEach(app.vpn.notes, id: \.self) { note in errorNotice(note, symbol: "info.circle") }
             }
         }
+    }
+
+    private func tunnelRecoveryNotice(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label(message, systemImage: "exclamationmark.triangle")
+                .font(Theme.type(.caption, .semibold))
+                .foregroundStyle(Theme.cisco)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(L.tunnelRecoveryHint)
+                .font(Theme.type(.caption2))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(L.tunnelReconnect, systemImage: "arrow.clockwise") {
+                app.reconnectTunnel()
+            }
+            .buttonStyle(GozarButtonStyle())
+            .disabled(app.working)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var hero: some View {
@@ -119,58 +263,234 @@ struct Overview: View {
 struct ConnectSwitch: View {
     let app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isWindowVisible) private var isWindowVisible
+    @Environment(\.isWindowActive) private var isWindowActive
+    @State private var hovering = false
     var compact = false
+    var orbital = false
 
     private var title: String {
         if app.connecting { return L.connecting }
-        return app.on || app.vpn.loop ? L.disconnect : L.connect
+        return app.on || app.vpn.loop ? L.disconnect : L.tapToConnect
     }
 
     var body: some View {
-        let size: CGFloat = compact ? 53 : 120
-        let animate = !reduceMotion && !app.snapshot
+        let size: CGFloat = orbital ? 148 : compact ? 53 : 120
+        let animate = !reduceMotion && !app.snapshot && isWindowVisible && isWindowActive
+        let active = app.on || app.connecting
+        let breathe = animate && app.on && !app.connecting
         Button(action: app.toggleConnection) {
-            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !(app.on || app.connecting) || !animate)) { timeline in
-                let seconds = animate ? timeline.date.timeIntervalSinceReferenceDate : 0
-                let angle = app.connecting ? seconds.truncatingRemainder(dividingBy: 2) * 180 : 0
-                let breathing = app.on && animate ? 0.34 + 0.10 * sin(seconds * 1.7) : 0.40
-                ZStack {
-                    Circle()
-                        .fill(.radialGradient(colors: [Theme.vpn.opacity(breathing * 0.51), .clear],
-                                              center: .center, startRadius: size / 3, endRadius: size * 0.67))
-                        .scaleEffect(1.36)
-                        .opacity(app.on || app.connecting ? 1 : 0)
-                    Circle().strokeBorder(Theme.accent(app).opacity(0.22))
-                    Circle().strokeBorder(Theme.accent(app).opacity(0.32))
-                        .padding(compact ? 3 : 6)
-                    Circle()
-                        .fill(app.on || app.connecting ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(.thinMaterial))
-                        .shadow(color: app.on || app.connecting ? Theme.vpn.opacity(breathing) : .clear, radius: 18)
-                        .padding(compact ? 7 : 13)
-                    Circle()
-                        .strokeBorder(.linearGradient(colors: [.white.opacity(0.45), .white.opacity(0.04)],
-                                                      startPoint: .topTrailing, endPoint: .bottomLeading))
-                        .padding(compact ? 7 : 13)
-                    if app.connecting {
+            ZStack {
+                if orbital {
+                    OrbitalWaveRing(active: app.on, connecting: app.connecting, problem: app.problem,
+                                    size: 274, animate: breathe)
+                }
+                TimelineView(.animation(minimumInterval: 1.0 / 10, paused: !breathe)) { timeline in
+                    let seconds = timeline.date.timeIntervalSinceReferenceDate
+                    let glow = breathe ? 0.42 + 0.08 * sin(seconds * 1.7) : 0.42
+                    ZStack {
                         Circle()
-                            .strokeBorder(AngularGradient(colors: [.clear, Theme.vpn, Theme.blue, .clear],
-                                                          center: .center, angle: .degrees(angle)), lineWidth: 2)
+                            .fill(.radialGradient(colors: [Theme.vpn.opacity(glow * 0.50), .clear],
+                                                  center: .center, startRadius: size / 4, endRadius: size / 2))
+                            .scaleEffect(1.38)
+                            .opacity(active ? 1 : 0)
+                        if !orbital {
+                            Circle().strokeBorder(Theme.accent(app).opacity(0.22))
+                            Circle().strokeBorder(Theme.accent(app).opacity(0.32))
+                                .padding(compact ? 3 : 6)
+                        }
+                        Circle()
+                            .fill(active ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.hex(0x212127)))
+                            .shadow(color: active ? Theme.vpn.opacity(glow) : .black.opacity(0.45), radius: orbital ? 24 : 18)
+                            .padding(orbital ? 10 : compact ? 7 : 13)
+                        Circle()
+                            .strokeBorder(.linearGradient(colors: [.white.opacity(active ? 0.35 : 0.14), .white.opacity(0.03)],
+                                                          startPoint: .topTrailing, endPoint: .bottomLeading))
+                            .padding(orbital ? 10 : compact ? 7 : 13)
+                        VStack(spacing: orbital ? 6 : 0) {
+                            Image(systemName: "power")
+                                .font(.system(size: orbital ? 34 : compact ? 19 : 35, weight: .medium))
+                                .foregroundStyle(active ? .white : .secondary)
+                            if orbital {
+                                Text(title)
+                                    .font(Theme.type(.caption, .semibold))
+                                    .foregroundStyle(active ? .white.opacity(0.95) : .secondary)
+                                    .lineLimit(1)
+                            }
+                        }
                     }
-                    Image(systemName: "power")
-                        .font(.system(size: compact ? 19 : 37, weight: .medium))
-                        .foregroundStyle(app.on || app.connecting ? .white : .secondary)
-                        .symbolEffect(.pulse, isActive: app.connecting && animate)
                 }
                 .frame(width: size, height: size)
+                .overlay {
+                    if app.connecting {
+                        ConnectingRing(lineWidth: compact ? 1.6 : 2.4, animate: animate)
+                            .padding(orbital ? 4 : 0)
+                            .transition(.opacity)
+                    }
+                }
+                .scaleEffect(!reduceMotion && hovering && !app.working ? 1.03 : 1)
+            }
+        }
+        .buttonStyle(OrbPressStyle())
+        .onHover { hovering = $0 }
+        .disabled(app.working)
+        .accessibilityLabel(title)
+        .accessibilityValue(app.connecting ? L.connecting : app.on ? L.connected : L.disconnected)
+        .help(title)
+        .animation(animate ? .smooth(duration: 0.22) : nil, value: app.on)
+        .animation(animate ? .smooth(duration: 0.18) : nil, value: app.connecting)
+        .animation(animate ? Theme.motion : nil, value: hovering)
+    }
+}
+
+private struct ConnectingRing: View {
+    let lineWidth: CGFloat
+    let animate: Bool
+
+    private let sweep = 0.26
+    private let secondsPerTurn = 2.6
+
+    var body: some View {
+        ZStack {
+            Circle().strokeBorder(Theme.vpn.opacity(0.32), lineWidth: lineWidth)
+            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !animate)) { timeline in
+                let seconds = timeline.date.timeIntervalSinceReferenceDate
+                let angle = animate ? seconds.truncatingRemainder(dividingBy: secondsPerTurn) / secondsPerTurn * 360 : 225
+                Circle().inset(by: lineWidth / 2)
+                    .trim(from: 0, to: sweep)
+                    .stroke(
+                        AngularGradient(colors: [Theme.vpn.opacity(0.32), Theme.vpn, Theme.orangeBright],
+                                        center: .center, startAngle: .zero, endAngle: .degrees(sweep * 360)),
+                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(angle))
+                    // The wrap maps to the same pixel positions without implicit interpolation.
+                    .transaction { $0.animation = nil }
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct OrbPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.97 : 1)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.16), value: configuration.isPressed)
+    }
+}
+
+private struct CompactStatPill: View {
+    let title: String
+    let symbol: String
+    let value: Double
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let display = Fmt.rate(value)
+        let parts = display.split(separator: " ", maxSplits: 1)
+        HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(Theme.hex(0x23232A))
+                    .frame(width: 34, height: 34)
+                Image(systemName: symbol)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Theme.vpn)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(Theme.type(.caption2))
+                    .foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(parts.first.map(String.init) ?? display)
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                    if parts.count > 1 {
+                        Technical(String(parts[1]), font: .caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .lineLimit(1)
+                .environment(\.layoutDirection, .leftToRight)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
+        .background(Theme.hex(0x16161B), in: .rect(cornerRadius: 20))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20)
+                .strokeBorder(.white.opacity(0.08))
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct CompactServerPill: View {
+    let app: AppModel
+
+    private var latencyMs: Double? {
+        guard let active = app.exits.activeExit else { return nil }
+        return app.exitTests[active.id]?.connectMs
+    }
+
+    var body: some View {
+        let activeExit = app.exits.activeExit
+        let subtitle: String = app.vpn.exitIP ?? activeExit?.address ?? L.chooseServer
+        Button {
+            app.destination = .server
+        } label: {
+            HStack(spacing: 11) {
+                ZStack {
+                    Circle()
+                        .fill(Theme.vpn.opacity(0.18))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Theme.vpn)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(activeExit?.name ?? L.noActiveExit)
+                        .font(Theme.type(.callout, .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                if let latencyMs {
+                    HStack(spacing: 5) {
+                        Image(systemName: "cellularbars")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(Theme.vpn)
+                        Technical(Fmt.milliseconds(latencyMs), font: .caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Image(systemName: "chevron.left.circle.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(.secondary.opacity(0.75))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(Theme.hex(0x16161B), in: .rect(cornerRadius: 22))
+            .overlay {
+                RoundedRectangle(cornerRadius: 22)
+                    .strokeBorder(.white.opacity(0.08))
+                    .allowsHitTesting(false)
             }
         }
         .buttonStyle(.plain)
-        .disabled(app.working)
-        .accessibilityLabel(title)
-        .accessibilityValue(app.on ? L.connected : L.disconnected)
-        .help(title)
-        .animation(reduceMotion ? nil : Theme.motion, value: app.on)
-        .animation(reduceMotion ? nil : Theme.motion, value: app.connecting)
+        .accessibilityLabel(activeExit?.name ?? L.noActiveExit)
     }
 }
 
@@ -181,7 +501,10 @@ struct ConnectionState: View {
         let label = app.connecting ? L.connecting : app.problem ? L.problem : app.on ? L.connected : L.disconnected
         HStack(spacing: 8) {
             HealthDot(color: app.connecting ? Theme.vpn : app.problem ? Theme.cisco : app.on ? Theme.good : .gray, size: 8)
-            Text(label).font(Theme.headline).lineLimit(1)
+            Text(label)
+                .font(Theme.headline)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
     }
 }
@@ -206,7 +529,6 @@ private struct RateReadout: View {
                     .font(Theme.number)
                     .foregroundStyle(.linearGradient(colors: [Theme.routeInk(route, in: colorScheme), Theme.color(route)],
                                                       startPoint: .top, endPoint: .bottom))
-                    .contentTransition(.numericText())
                 if parts.count > 1 {
                     Technical(String(parts[1]), font: .caption).foregroundStyle(.secondary)
                 }
@@ -214,7 +536,6 @@ private struct RateReadout: View {
             .lineLimit(1)
             .minimumScaleFactor(0.76)
             .environment(\.layoutDirection, .leftToRight)
-            .animation(reduceMotion ? nil : Theme.motion, value: value)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -224,7 +545,6 @@ private struct RateReadout: View {
 private struct RouteTraffic: View {
     let app: AppModel
     let route: Route
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let sample = app.totals[route]
@@ -251,8 +571,6 @@ private struct RouteTraffic: View {
                 }
                 .lineLimit(1)
                 .minimumScaleFactor(0.78)
-                .contentTransition(.numericText())
-                .animation(reduceMotion ? nil : Theme.motion, value: sample)
                 MetricChart(app.routeHistory(route), color: color)
                     .frame(height: 30)
                     .accessibilityLabel(L.download + " · " + L.history2m)
@@ -431,9 +749,11 @@ private struct ChainLink: View {
     let snapshot: Bool
     let compact: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isWindowVisible) private var isWindowVisible
+    @Environment(\.isWindowActive) private var isWindowActive
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || rate < 1 || snapshot)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 12.0, paused: reduceMotion || rate < 1 || snapshot || !isWindowVisible || !isWindowActive)) { timeline in
             Canvas { context, size in
                 let speed = 0.27 + min(0.65, log10(max(1, rate)) * 0.10)
                 let phase = snapshot ? 0.18 : (timeline.date.timeIntervalSinceReferenceDate * speed)
@@ -448,12 +768,13 @@ private struct ChainLink: View {
                 ))
                 if rate >= 1, !reduceMotion {
                     let diameter: CGFloat = compact ? 3 : 4
+                    var dots = Path()
                     for index in 0..<(compact ? 1 : 4) {
                         let position = (phase + Double(index) / 4).truncatingRemainder(dividingBy: 1)
                         let x = (1 - position) * max(0, size.width - diameter)
-                        let dot = Path(ellipseIn: CGRect(x: x, y: y - diameter / 2, width: diameter, height: diameter))
-                        context.fill(dot, with: .color(color))
+                        dots.addEllipse(in: CGRect(x: x, y: y - diameter / 2, width: diameter, height: diameter))
                     }
+                    context.fill(dots, with: .color(color))
                 }
             }
         }

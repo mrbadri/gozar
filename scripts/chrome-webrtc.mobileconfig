@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+    <key>PayloadIdentifier</key>
+    <string>ir.mrbadri.gozar.chrome-webrtc</string>
+    <key>PayloadUUID</key>
+    <string>3FBE9361-44BD-4A80-9D13-3D73A1D060C1</string>
+    <key>PayloadDisplayName</key>
+    <string>Gozar WebRTC for Google Chrome</string>
+    <key>PayloadDescription</key>
+    <string>Disable WebRTC UDP connections that bypass the proxy in Google Chrome.</string>
+    <key>PayloadScope</key>
+    <string>User</string>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key>
+            <string>com.apple.ManagedClient.preferences</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadIdentifier</key>
+            <string>ir.mrbadri.gozar.chrome-webrtc.preferences</string>
+            <key>PayloadUUID</key>
+            <string>E45ED4F1-45C4-45CA-BDCE-AC3EE165D729</string>
+            <key>PayloadDisplayName</key>
+            <string>Chrome WebRTC IP handling</string>
+            <key>PayloadContent</key>
+            <dict>
+                <key>com.google.Chrome</key>
+                <dict>
+                    <key>Forced</key>
+                    <array>
+                        <dict>
+                            <key>mcx_preference_settings</key>
+                            <dict>
+                                <key>WebRtcIPHandling</key>
+                                <string>disable_non_proxied_udp</string>
+                            </dict>
+                        </dict>
+                    </array>
+                </dict>
+            </dict>
+        </dict>
+    </array>
+</dict>
+</plist>

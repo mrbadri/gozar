@@ -24,7 +24,7 @@ resources="$bundle/Resources"
 cli="$resources/cli"
 mkdir -p "$bundle/MacOS" "$cli/laptop-vpn.d" "$cli/docs" "$resources/xray" "$resources/fonts" "$iconset"
 
-for product in Gozar vpn-router gozarctl; do
+for product in Gozar vpn-router gozarctl gozar-mcp; do
     /usr/bin/lipo -create "$bin/$product" "$other_bin/$product" -output "$bundle/MacOS/$product"
     chmod 755 "$bundle/MacOS/$product"
 done
@@ -32,6 +32,7 @@ done
 /usr/bin/install -m 644 Resources/Info.plist "$bundle/Info.plist"
 /usr/bin/install -m 755 cli/laptop-vpn.sh "$cli"
 /usr/bin/install -m 644 cli/laptop-vpn.d/{*.json,_vpn} "$cli/laptop-vpn.d"
+/usr/bin/install -m 644 cli/laptop-vpn.d/{timezone,protection}.sh "$cli/laptop-vpn.d"
 /usr/bin/install -m 644 docs/LAPTOP-VPN.md "$cli/docs"
 doc_renderer="$PWD/cli/laptop-vpn.d/docs.py"
 (cd "$cli/docs" && /usr/bin/python3 -I - "$doc_renderer" <<'PY'

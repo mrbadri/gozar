@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct StatePaths: Sendable, Equatable {
@@ -17,11 +18,18 @@ public struct StatePaths: Sendable, Equatable {
 
     public var routes: URL { stateDir.appendingPathComponent("routes.json") }
     public var connection: URL { stateDir.appendingPathComponent("connection.json") }
+    public var protection: URL { stateDir.appendingPathComponent("protection.json") }
+    public var protectionSession: URL { stateDir.appendingPathComponent("protection-session") }
+    public var tunnelGeneration: URL { stateDir.appendingPathComponent("tunnel-generation") }
+    public var guardedDisconnect: URL { stateDir.appendingPathComponent("guarded-disconnect") }
     public var sshLog: URL { stateDir.appendingPathComponent("ssh.log") }
     public var routerLog: URL { stateDir.appendingPathComponent("router.log") }
     public var routerPID: URL { stateDir.appendingPathComponent("router.pid") }
     public var routerToken: URL { stateDir.appendingPathComponent("router.token") }
     public var routerInfo: URL { stateDir.appendingPathComponent("router.json") }
+    /// Last guarded proxy port, kept across restarts so already-running Claude
+    /// sessions keep working after `vpn-router` is replaced or restarted.
+    public var guardedPort: URL { stateDir.appendingPathComponent("guarded.port") }
 }
 
 public struct ConfigError: LocalizedError, Sendable {
@@ -89,7 +97,7 @@ public struct ConfigStore: Sendable {
 
     /// Retain the returned timer while watching and cancel it to stop polling.
     public func watch(onChange: @escaping @Sendable () -> Void) -> DispatchSourceTimer {
-        let files = [paths.routes, paths.connection]
+        let files = [paths.routes, paths.connection, paths.protection]
         var previous = files.map(FileStamp.init)
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "ir.mrbadri.gozar.config"))
         timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
@@ -105,13 +113,21 @@ public struct ConfigStore: Sendable {
     }
 
     private struct FileStamp: Equatable {
-        let modified: Date?
-        let inode: UInt64?
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let inode: UInt64
 
         init(_ url: URL) {
-            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-            modified = attributes?[.modificationDate] as? Date
-            inode = attributes?[.systemFileNumber] as? UInt64
+            var st = Darwin.stat()
+            if stat(url.path, &st) == 0 {
+                mtimeSec = st.st_mtimespec.tv_sec
+                mtimeNsec = st.st_mtimespec.tv_nsec
+                inode = UInt64(st.st_ino)
+            } else {
+                mtimeSec = -1
+                mtimeNsec = -1
+                inode = 0
+            }
         }
     }
 }

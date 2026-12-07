@@ -16,10 +16,13 @@ func loopbackListener(port: UInt16) throws -> NWListener {
 }
 
 func makeConnection(_ destination: SocksWire.Destination) -> NWConnection {
-    NWConnection(
+    let parameters = tcpParameters()
+    // The system SOCKS proxy can point back to this router.
+    parameters.preferNoProxies = true
+    return NWConnection(
         host: NWEndpoint.Host(destination.host),
         port: NWEndpoint.Port(rawValue: destination.port)!,
-        using: tcpParameters()
+        using: parameters
     )
 }
 

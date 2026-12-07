@@ -56,6 +56,35 @@ public struct ConfCLI {
                 case "validate":
                     _ = try ConfConnection(files)
                     for note in try ConfRoutes.notes(ConfRoutes(files).load()) { printError("note: \(note)") }
+                case "protection", "protection-mode", "protection-set":
+                    let paths = StatePaths(stateDir: files.state)
+                    var settings: ProtectionSettings
+                    if command == "protection-set" {
+                        guard let mode = args.first, mode == "true" || mode == "false" else {
+                            throw ConfigError("usage: vpn protection set <true|false> [DOMAIN …] [host:IP_OR_CIDR …]")
+                        }
+                        var domains: [String] = []
+                        var hosts: [String] = []
+                        for item in args.dropFirst() {
+                            if item.hasPrefix("host:") {
+                                hosts.append(String(item.dropFirst("host:".count)))
+                            } else {
+                                domains.append(item)
+                            }
+                        }
+                        settings = try ProtectionSettings(
+                            syncTimezone: mode == "true", domains: domains, hosts: hosts)
+                        try files.createState()
+                        try files.locked { try JSONEncoder().encode(settings).write(to: paths.protection, options: .atomic) }
+                    } else {
+                        settings = try ProtectionSettings.load(at: paths.protection)
+                    }
+                    if command == "protection-mode" {
+                        let guarded = !settings.domains.isEmpty || !settings.hosts.isEmpty
+                        printOut(guarded ? "guard" : settings.syncTimezone ? "clock" : "off")
+                    } else {
+                        printOut(String(decoding: try JSONEncoder().encode(settings), as: UTF8.self))
+                    }
                 case "check", "routes", "bypass":
                     let routes = ConfRoutes(files)
                     let args = try ConfArguments(args, required: command == "check" ? ["site"] : [],
@@ -64,7 +93,19 @@ public struct ConfCLI {
                     let cisco = args.flags.contains("--cisco")
                     let json = args.flags.contains("--json")
                     if command == "check" {
-                        try printOut(routes.check(args.positionals[0], cisco: cisco, json: json))
+                        let site = args.positionals[0]
+                        let protection = try ProtectionSettings.load(at: StatePaths(stateDir: files.state).protection)
+                        if !protection.domains.isEmpty, let host = try? RuleEngine.parseDomain(site).name,
+                           let protected = try protection.initEngine().match(host) {
+                            if json {
+                                printOut(ConfJSON.object(["route": .string("vpn"), "rule": .string(protected.rule.name),
+                                                          "pattern": .string(protected.pattern), "host": .string(host)]).rendered())
+                            } else {
+                                printOut("\(host) → vpn  (rule \"Kill switch\", matches \(protected.pattern))")
+                            }
+                        } else {
+                            try printOut(routes.check(site, cisco: cisco, json: json))
+                        }
                     } else if command == "routes" {
                         try printOut(routes.list(cisco: cisco, json: json))
                     } else {

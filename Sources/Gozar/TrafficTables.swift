@@ -3,6 +3,7 @@ import SwiftUI
 
 struct LiveScreen: View {
     let app: AppModel
+    @Environment(\.isCompactWindow) private var compact
     @State private var search = ""
     @State private var route: Route?
     @State private var onlyOpen = false
@@ -23,7 +24,7 @@ struct LiveScreen: View {
     var body: some View {
         ScreenPage(screen: .live) {
             if app.router != nil {
-                if app.paused {
+                if app.paused && !compact {
                     Text(String(format: L.newRows, locale: Locale(identifier: "fa_IR"), app.unseen))
                         .font(Theme.type(.caption, .semibold))
                         .foregroundStyle(Theme.vpn)
@@ -33,6 +34,8 @@ struct LiveScreen: View {
                 }
                 Button(app.paused ? L.resume : L.pause, systemImage: app.paused ? "play.fill" : "pause.fill", action: app.togglePause)
                     .buttonStyle(GozarButtonStyle())
+                    .labelStyle(.iconOnly)
+                    .help(app.paused ? L.resume : L.pause)
                     .accessibilityLabel(app.paused ? L.resume : L.pause)
             }
         } content: {
@@ -40,57 +43,84 @@ struct LiveScreen: View {
                 PageScroll { RouterEmpty(app: app) }
             } else {
                 VStack(spacing: Theme.gap) {
-                    Card { filters }
+                    Card(padding: compact ? 12 : 16) { filters }
                     let filtered = rows
                     if filtered.isEmpty {
                         Card {
                             EmptyMessage(title: app.rowsVisible.isEmpty ? L.emptyConnections : L.noMatches, symbol: "bolt.horizontal.circle")
                         }
+                    } else if compact {
+                        ScrollView {
+                            LazyVStack(spacing: 10) {
+                                ForEach(filtered) { row in
+                                    LiveConnectionCard(app: app, row: row)
+                                }
+                            }
+                            .padding(.bottom, 92)
+                        }
                     } else {
                         table(filtered)
                     }
                 }
-                .padding(.horizontal, 24)
+                .padding(.horizontal, compact ? 16 : 24)
                 .padding(.top, 6)
-                .padding(.bottom, 24)
+                .padding(.bottom, compact ? 0 : 24)
             }
         }
     }
 
+    @ViewBuilder
     private var filters: some View {
-        HStack(spacing: 13) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                TextEntry(title: L.searchHost, text: $search, placeholder: "example.com", snapshot: app.snapshot)
-            }
-            .frame(maxWidth: 225)
-            Spacer(minLength: 2)
-            if app.snapshot {
-                HStack(spacing: 2) {
-                    segment(L.all, selected: true)
-                    ForEach(Route.ordered, id: \.self) { segment(L.route($0), selected: false) }
+        if compact {
+            VStack(spacing: 10) {
+                TextEntry(title: L.searchHost, text: $search, placeholder: "example.com", snapshot: app.snapshot, icon: "magnifyingglass")
+                routePicker
+                    .frame(maxWidth: .infinity)
+                HStack {
+                    LabeledSwitch(title: L.onlyOpen, isOn: $onlyOpen, snapshot: app.snapshot)
+                        .onChange(of: onlyOpen) { _, on in if on { onlyErrors = false } }
+                    Spacer(minLength: 8)
+                    LabeledSwitch(title: L.onlyErrors, isOn: $onlyErrors, snapshot: app.snapshot)
+                        .onChange(of: onlyErrors) { _, on in if on { onlyOpen = false } }
                 }
-                .padding(2)
-                .background(.quaternary.opacity(0.42), in: .rect(cornerRadius: 7))
-                .accessibilityLabel(L.route)
-            } else {
-                Picker(L.route, selection: $route) {
-                    Text(L.all).tag(nil as Route?)
-                    ForEach(Route.ordered, id: \.self) { route in
-                        Text(L.route(route)).tag(Optional(route))
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .accessibilityLabel(L.route)
-                .frame(maxWidth: 255)
             }
-            LabeledSwitch(title: L.onlyOpen, isOn: $onlyOpen, snapshot: app.snapshot)
-                .onChange(of: onlyOpen) { _, on in if on { onlyErrors = false } }
-                .fixedSize()
-            LabeledSwitch(title: L.onlyErrors, isOn: $onlyErrors, snapshot: app.snapshot)
-                .onChange(of: onlyErrors) { _, on in if on { onlyOpen = false } }
-                .fixedSize()
+        } else {
+            HStack(spacing: 13) {
+                TextEntry(title: L.searchHost, text: $search, placeholder: "example.com", snapshot: app.snapshot, icon: "magnifyingglass")
+                    .frame(maxWidth: 240)
+                Spacer(minLength: 2)
+                routePicker
+                    .frame(maxWidth: 255)
+                LabeledSwitch(title: L.onlyOpen, isOn: $onlyOpen, snapshot: app.snapshot)
+                    .onChange(of: onlyOpen) { _, on in if on { onlyErrors = false } }
+                    .fixedSize()
+                LabeledSwitch(title: L.onlyErrors, isOn: $onlyErrors, snapshot: app.snapshot)
+                    .onChange(of: onlyErrors) { _, on in if on { onlyOpen = false } }
+                    .fixedSize()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var routePicker: some View {
+        if app.snapshot {
+            HStack(spacing: 2) {
+                segment(L.all, selected: true)
+                ForEach(Route.ordered, id: \.self) { segment(L.route($0), selected: false) }
+            }
+            .padding(2)
+            .background(.quaternary.opacity(0.42), in: .rect(cornerRadius: 7))
+            .accessibilityLabel(L.route)
+        } else {
+            Picker(L.route, selection: $route) {
+                Text(L.all).tag(nil as Route?)
+                ForEach(Route.ordered, id: \.self) { route in
+                    Text(L.route(route)).tag(Optional(route))
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityLabel(L.route)
         }
     }
 
@@ -181,6 +211,7 @@ private struct ConnectionStateIcon: View {
 
 struct DomainsScreen: View {
     let app: AppModel
+    @Environment(\.isCompactWindow) private var compact
     @State private var selected: String?
     @State private var hovered: String?
     @State private var order = [KeyPathComparator(\DomainStat.bytesDown, order: .reverse)]
@@ -196,6 +227,29 @@ struct DomainsScreen: View {
                 PageScroll { RouterEmpty(app: app) }
             } else if app.domains.isEmpty {
                 PageScroll { Card { EmptyMessage(title: L.emptyDomains, symbol: "globe") } }
+            } else if compact {
+                let rows = app.domains.sorted(using: order)
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(rows) { row in
+                            DomainMobileCard(app: app, row: row) {
+                                selected = row.domain
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 92)
+                }
+                .sheet(isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
+                    if let selected, let domain = app.domains.first(where: { $0.domain == selected }) {
+                        DomainInspector(app: app, domain: domain) { self.selected = nil }
+                            .padding(16)
+                            .frame(width: 360, height: 480)
+                            .background { WindowBackdrop() }
+                            .gozarLocale()
+                    }
+                }
             } else {
                 HStack(alignment: .top, spacing: 12) {
                     let rows = app.domains.sorted(using: order)
@@ -440,4 +494,73 @@ private struct TrafficCell<ID: Equatable>: ViewModifier {
 
 private extension DomainStat {
     var sortLatency: Double { connectMsAvg ?? .infinity }
+}
+
+private struct LiveConnectionCard: View {
+    let app: AppModel
+    let row: ConnStat
+
+    var body: some View {
+        Card(padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    ConnectionStateIcon(row: row)
+                        .frame(width: 18)
+                    Technical("\(row.host):\(row.port)", font: .callout.weight(.semibold))
+                        .truncationMode(.middle)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    RouteChip(route: row.route)
+                }
+                HStack(spacing: 10) {
+                    if let rule = row.rule {
+                        Text(rule)
+                            .font(Theme.type(.caption2))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Technical("↓ " + Fmt.bytes(row.bytesDown), font: .caption2).foregroundStyle(.secondary)
+                    Technical("↑ " + Fmt.bytes(row.bytesUp), font: .caption2).foregroundStyle(.secondary)
+                    if row.connectMs != nil {
+                        Technical(Fmt.milliseconds(row.connectMs), font: .caption2).foregroundStyle(Theme.vpn)
+                    }
+                }
+            }
+        }
+        .contextMenu { RouteActions(app: app, domain: registrableDomain(row.host)) }
+    }
+}
+
+private struct DomainMobileCard: View {
+    let app: AppModel
+    let row: DomainStat
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            Card(padding: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Technical(row.domain, font: .callout.weight(.semibold))
+                            .truncationMode(.middle)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        RouteChip(route: row.route)
+                    }
+                    HStack(spacing: 12) {
+                        Technical("↓ " + Fmt.bytes(row.bytesDown), font: .caption2).foregroundStyle(.secondary)
+                        Technical(Fmt.rate(row.rateDown), font: .caption2.weight(.medium)).foregroundStyle(Theme.vpn)
+                        Spacer(minLength: 4)
+                        Technical(Fmt.milliseconds(row.connectMsAvg), font: .caption2).foregroundStyle(.secondary)
+                        if row.failed > 0 {
+                            Technical("\(row.failed)×", font: .caption2).foregroundStyle(Theme.failed)
+                        }
+                    }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .contextMenu { RouteActions(app: app, domain: row.domain) }
+    }
 }

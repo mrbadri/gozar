@@ -48,19 +48,19 @@ struct ExitForm: View {
                 } else {
                     VStack(spacing: 9) {
                         FieldRow(title: L.relayHost) {
-                            TextEntry(title: L.relayHost, text: $host, placeholder: "edge.example.net")
+                            TextEntry(title: L.relayHost, text: $host, placeholder: "edge.example.net", icon: "server.rack")
                         }
                         FieldRow(title: L.relayPort) {
-                            TextEntry(title: L.relayPort, text: $port)
+                            TextEntry(title: L.relayPort, text: $port, icon: "number")
                         }
                         FieldRow(title: L.relayUser) {
-                            TextEntry(title: L.relayUser, text: $user)
+                            TextEntry(title: L.relayUser, text: $user, icon: "person")
                         }
                         FieldRow(title: L.sshPassword) {
-                            TextEntry(title: L.sshPassword, text: $password, secure: true)
+                            TextEntry(title: L.sshPassword, text: $password, secure: true, icon: "lock")
                         }
                     }
-                    .frame(height: 174, alignment: .top)
+                    .frame(height: 194, alignment: .top)
                 }
             }
             let validation = showedValidation ? validationError : nil
@@ -116,10 +116,10 @@ struct ExitForm: View {
                         .onChange(of: pasted) { _, _ in error = nil }
                 }
             }
-            .frame(height: 93)
+            .frame(height: 98)
             .frame(maxWidth: .infinity, alignment: .topLeading)
-            .background(.primary.opacity(0.035), in: .rect(cornerRadius: 12))
-            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.vpn.opacity(0.28)).allowsHitTesting(false) }
+            .background(Theme.hex(0x111116), in: .rect(cornerRadius: 12))
+            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.vpn.opacity(0.38), lineWidth: 1.2).allowsHitTesting(false) }
             HStack(spacing: 8) {
                 Button(L.pasteClipboard, systemImage: "clipboard") {
                     if let text = NSPasteboard.general.string(forType: .string) { pasted = text }

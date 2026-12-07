@@ -3,6 +3,7 @@ import SwiftUI
 
 struct RulesScreen: View {
     let app: AppModel
+    @Environment(\.isCompactWindow) private var compact
     @State private var site = ""
     @State private var answer: RouteDecision?
     @State private var checkError: String?
@@ -11,11 +12,20 @@ struct RulesScreen: View {
 
     var body: some View {
         ScreenPage(screen: .rules) {
+            Button(L.groups, systemImage: "square.stack.3d.up") { app.groupsPresented = true }
+                .buttonStyle(GozarButtonStyle())
+                .compactIconOnly(compact)
+                .help(L.manageGroups)
+                .accessibilityLabel(L.manageGroups)
             Button(L.findDomains, systemImage: "globe.badge.chevron.backward") { discover = true }
                 .buttonStyle(GozarButtonStyle())
+                .compactIconOnly(compact)
+                .help(L.findDomains)
                 .accessibilityLabel(L.findDomains)
             Button(L.newRule, systemImage: "plus") { addRule = true }
                 .buttonStyle(GozarButtonStyle(prominent: true))
+                .compactIconOnly(compact)
+                .help(L.newRule)
                 .accessibilityLabel(L.newRule)
                 .disabled(app.working)
         } content: {
@@ -55,20 +65,38 @@ struct RulesScreen: View {
         .sheet(isPresented: $discover) { DiscoverySheet(app: app) }
     }
 
+    @ViewBuilder
     private var checker: some View {
-        HStack(spacing: 13) {
-            Label(L.checkSite, systemImage: "magnifyingglass")
-                .font(Theme.type(.callout, .semibold))
-            TextEntry(title: L.checkSite, text: $site, placeholder: "https://example.com", snapshot: app.snapshot)
-                .frame(maxWidth: 245)
-            Spacer(minLength: 0)
-            if let answer {
-                Text(answer.rule ?? L.noRule).font(Theme.type(.caption)).foregroundStyle(.secondary)
-                if let pattern = answer.pattern { Technical(pattern, font: .caption).foregroundStyle(.secondary) }
-                RouteChip(route: answer.route)
+        if compact {
+            VStack(alignment: .leading, spacing: 8) {
+                TextEntry(title: L.checkSite, text: $site, placeholder: "https://example.com", snapshot: app.snapshot, icon: "magnifyingglass")
+                if let answer {
+                    HStack(spacing: 8) {
+                        Text(answer.rule ?? L.noRule).font(Theme.type(.caption)).foregroundStyle(.secondary)
+                        if let pattern = answer.pattern { Technical(pattern, font: .caption).foregroundStyle(.secondary) }
+                        Spacer(minLength: 0)
+                        RouteChip(route: answer.route)
+                    }
+                }
+                if let checkError {
+                    Text(checkError).font(Theme.type(.caption)).foregroundStyle(Theme.failed).lineLimit(2)
+                }
             }
-            if let checkError {
-                Text(checkError).font(Theme.type(.caption)).foregroundStyle(Theme.failed).lineLimit(1).help(checkError)
+        } else {
+            HStack(spacing: 13) {
+                Label(L.checkSite, systemImage: "magnifyingglass")
+                    .font(Theme.type(.callout, .semibold))
+                TextEntry(title: L.checkSite, text: $site, placeholder: "https://example.com", snapshot: app.snapshot, icon: "magnifyingglass")
+                    .frame(maxWidth: 245)
+                Spacer(minLength: 0)
+                if let answer {
+                    Text(answer.rule ?? L.noRule).font(Theme.type(.caption)).foregroundStyle(.secondary)
+                    if let pattern = answer.pattern { Technical(pattern, font: .caption).foregroundStyle(.secondary) }
+                    RouteChip(route: answer.route)
+                }
+                if let checkError {
+                    Text(checkError).font(Theme.type(.caption)).foregroundStyle(Theme.failed).lineLimit(1).help(checkError)
+                }
             }
         }
     }
@@ -90,7 +118,9 @@ private struct RuleCard: View {
     let rule: Rule
     let position: Int
     let move: (String, Int) -> Void
+    @Environment(\.isCompactWindow) private var compact
     @State private var newDomain = ""
+    @State private var showAllTokens = false
     @State private var isDropTarget = false
     @State private var edit: RuleEdit?
     @State private var askingDelete = false
@@ -172,20 +202,33 @@ private struct RuleCard: View {
                 if let note = rule.note, !note.isEmpty {
                     Text(note).font(Theme.type(.caption)).foregroundStyle(.secondary).lineLimit(2)
                 }
-                HStack(alignment: .top, spacing: 12) {
-                    TokenLayout(spacing: 6) {
-                        ForEach(rule.domains + rule.hosts, id: \.self) { value in
-                            token(value)
+                let allTokens = rule.domains + rule.hosts
+                let visibleTokens = showAllTokens || allTokens.count <= 12 ? allTokens : Array(allTokens.prefix(12))
+                if compact {
+                    VStack(alignment: .leading, spacing: 10) {
+                        tokensGrid(allTokens: allTokens, visibleTokens: visibleTokens)
+                        HStack(spacing: 6) {
+                            TextEntry(title: L.addDomain, text: $newDomain, placeholder: "example.com", snapshot: app.snapshot, icon: "plus.circle")
+                                .onSubmit(add)
+                            Button(L.add, systemImage: "plus", action: add)
+                                .buttonStyle(GozarButtonStyle())
+                                .disabled(newDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || app.working)
+                            groupMenu(existing: Set(allTokens))
                         }
                     }
-                    Spacer(minLength: 4)
-                    HStack(spacing: 5) {
-                        TextEntry(title: L.addDomain, text: $newDomain, placeholder: "example.com", snapshot: app.snapshot)
-                            .frame(width: 145)
-                            .onSubmit(add)
-                        Button(L.addDomain, systemImage: "plus", action: add)
-                            .buttonStyle(GozarButtonStyle())
-                            .disabled(newDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || app.working)
+                } else {
+                    HStack(alignment: .top, spacing: 12) {
+                        tokensGrid(allTokens: allTokens, visibleTokens: visibleTokens)
+                        Spacer(minLength: 4)
+                        HStack(spacing: 5) {
+                            TextEntry(title: L.addDomain, text: $newDomain, placeholder: "example.com", snapshot: app.snapshot)
+                                .frame(width: 145)
+                                .onSubmit(add)
+                            Button(L.addDomain, systemImage: "plus", action: add)
+                                .buttonStyle(GozarButtonStyle())
+                                .disabled(newDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || app.working)
+                            groupMenu(existing: Set(allTokens))
+                        }
                     }
                 }
             }
@@ -251,6 +294,73 @@ private struct RuleCard: View {
         }
         .font(Theme.type(.caption, .medium))
         .lineLimit(1)
+    }
+
+    @ViewBuilder
+    private func tokensGrid(allTokens: [String], visibleTokens: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TokenLayout(spacing: 6) {
+                ForEach(visibleTokens, id: \.self) { value in
+                    token(value)
+                }
+            }
+            if allTokens.count > 12 {
+                Button {
+                    withAnimation(Theme.motion) { showAllTokens.toggle() }
+                } label: {
+                    Text(showAllTokens ? L.showLess : L.moreCount(allTokens.count - 12))
+                        .font(Theme.type(.caption, .semibold))
+                        .foregroundStyle(Theme.vpn)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Theme.vpn.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func groupMenu(existing: Set<String>) -> some View {
+        if app.snapshot {
+            Image(systemName: "square.stack.3d.up")
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 34, height: 34)
+                .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        } else {
+            Menu {
+                ForEach(app.groups) { group in
+                    let allAdded = !group.domains.isEmpty && group.domains.allSatisfy(existing.contains)
+                    Button {
+                        app.addGroup(group, toRule: rule)
+                    } label: {
+                        Label {
+                            Text("\(group.name) (\(group.domains.count))")
+                        } icon: {
+                            Image(systemName: allAdded ? "checkmark.circle.fill" : group.symbol)
+                        }
+                    }
+                    .disabled(group.domains.isEmpty || allAdded)
+                }
+                Divider()
+                Button(L.manageGroups, systemImage: "slider.horizontal.3") {
+                    app.groupsPresented = true
+                }
+            } label: {
+                Image(systemName: "square.stack.3d.up")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.vpn)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.vpn.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.vpn.opacity(0.28)) }
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(L.addGroup)
+            .accessibilityLabel(L.addGroup)
+            .disabled(app.working)
+        }
     }
 
     private func token(_ value: String) -> some View {

@@ -1,12 +1,27 @@
 import Foundation
 import GozarCore
 import Network
+import os
 
 final class SocksSession {
     private enum Phase { case greeting, dialing, replying, rejecting, splicing, done }
 
+    private static let queuePool: [DispatchQueue] = (0..<8).map {
+        DispatchQueue(label: "ir.mrbadri.gozar.router.connection.\($0)")
+    }
+    private static let nextQueueIndex = OSAllocatedUnfairLock(initialState: 0)
+
+    private static func assignQueue() -> DispatchQueue {
+        let idx = nextQueueIndex.withLock { i -> Int in
+            let current = i
+            i = (i &+ 1) % queuePool.count
+            return current
+        }
+        return queuePool[idx]
+    }
+
     private let client: NWConnection
-    private let queue = DispatchQueue(label: "ir.mrbadri.gozar.router.connection")
+    private let queue = SocksSession.assignQueue()
     private let state: RouterState
     private let upstreamPort: UInt16
     private let acceptedAt = Date()
@@ -16,14 +31,26 @@ final class SocksSession {
     private var deadline: DispatchSourceTimer?
     private var phase = Phase.greeting
     private var version = SocksWire.Version.five
+    private let httpConnect: Bool
+    private let requiresProtection: Bool
+    private var pendingUpload = Data()
     private var stat: ConnStat?
+    private var dialGuarded = false
+    private var dialFallback = false
+    private var dialSession: ProtectionMonitor.Session?
+    private var skipFinishRecord = false
     private var upstreamReady = false
     private var completedDirections = 0
 
-    init(client: NWConnection, state: RouterState, upstreamPort: UInt16) {
+    init(
+        client: NWConnection, state: RouterState, upstreamPort: UInt16,
+        httpConnect: Bool = false, requiresProtection: Bool? = nil
+    ) {
         self.client = client
         self.state = state
         self.upstreamPort = upstreamPort
+        self.httpConnect = httpConnect
+        self.requiresProtection = requiresProtection ?? httpConnect
     }
 
     func start() {
@@ -56,6 +83,7 @@ final class SocksSession {
     }
 
     private func readVersion() {
+        if httpConnect { readConnectHead(Data()); return }
         client.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] bytes, _, _, error in
             guard let self, phase == .greeting else { return }
             if let error { finish(error.localizedDescription); return }
@@ -67,6 +95,28 @@ final class SocksSession {
             case .some: rejectGreeting()
             case nil: finish(nil)
             }
+        }
+    }
+
+    private func readConnectHead(_ prefix: Data) {
+        if let end = prefix.range(of: RouterHTTPRequest.terminator)?.upperBound {
+            guard end <= RouterHTTPRequest.maxHeadBytes,
+                  let destination = RouterHTTPRequest.connectDestination(Data(prefix[..<end])) else {
+                sendFailure(code: 1, error: "Invalid HTTP CONNECT", httpStatus: "400 Bad Request")
+                return
+            }
+            pendingUpload = Data(prefix[end...])
+            dial(destination)
+            return
+        }
+        guard prefix.count < RouterHTTPRequest.maxHeadBytes else {
+            sendFailure(code: 1, error: "HTTP CONNECT headers too large", httpStatus: "431 Request Header Fields Too Large")
+            return
+        }
+        client.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, _, error in
+            guard let self, phase == .greeting else { return }
+            guard error == nil, let data, !data.isEmpty else { finish("Incomplete HTTP CONNECT"); return }
+            readConnectHead(prefix + data)
         }
     }
 
@@ -107,8 +157,29 @@ final class SocksSession {
 
     private func dial(_ destination: SocksWire.Destination) {
         phase = .dialing
-        let entry = state.queue.sync { state.register(destination, at: acceptedAt, traffic: traffic) }
+        let ticket = state.queue.sync {
+            state.register(destination, at: acceptedAt, traffic: traffic, requiresProtection: requiresProtection) { [weak self] in
+                guard let self else { return }
+                self.queue.async { [weak self] in
+                    guard let self, self.phase == .replying || self.phase == .splicing else { return }
+                    self.finish("Blocked by kill switch")
+                }
+            }
+        }
+        let entry = ticket.stat
         stat = entry
+        dialGuarded = ticket.guarded
+        dialFallback = ticket.wasGuardedDisconnectFallback
+        dialSession = ticket.session
+        if let cached = ticket.cachedFailure {
+            skipFinishRecord = true
+            sendFailure(code: cached.reply, error: cached.error)
+            return
+        }
+        guard ticket.allowed else { sendFailure(code: 2, error: "Blocked by kill switch"); return }
+        if entry.route == .direct {
+            deadline?.schedule(deadline: acceptedTime + .seconds(10))
+        }
         let vpn = entry.route == .vpn
         let endpoint = vpn ? SocksWire.Destination(host: "127.0.0.1", port: upstreamPort) : destination
         let remote = makeConnection(endpoint)
@@ -118,6 +189,13 @@ final class SocksSession {
             switch status {
             case .ready:
                 guard phase == .dialing else { return }
+                guard state.canForwardFast(
+                    id: entry.id, guarded: dialGuarded, route: entry.route,
+                    wasGuardedDisconnectFallback: dialFallback, session: dialSession
+                ) else {
+                    sendFailure(code: 2, error: "Blocked by kill switch")
+                    return
+                }
                 if vpn {
                     upstreamReady = true
                     state.queue.async { [state] in state.setUpstream(true) }
@@ -160,29 +238,52 @@ final class SocksSession {
             state.queue.async { [state] in state.setUpstream(false) }
         }
         let reply = connectionReply(for: error)
-        sendFailure(code: stat.route == .vpn && reply != 5 ? 1 : reply, error: error.localizedDescription)
+        let code = stat.route == .vpn && reply != 5 ? 1 : reply
+        let message = error.localizedDescription
+        if stat.route == .direct {
+            state.queue.async { [state] in
+                state.recordDirectFailure(host: stat.host, port: stat.port, reply: code, error: message)
+            }
+        }
+        sendFailure(code: code, error: message)
     }
 
-    private func sendFailure(code: UInt8, error: String) {
+    private func sendFailure(code: UInt8, error: String, httpStatus: String? = nil) {
         phase = .rejecting
         outbound?.stateUpdateHandler = nil
         outbound?.cancel()
-        client.send(content: SocksWire.reply(version, code: code), completion: .contentProcessed { [weak self] _ in
+        let status = httpStatus ?? (code == 2 ? "403 Forbidden" : "502 Bad Gateway")
+        let reply = httpConnect ? Data("HTTP/1.1 \(status)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8) : SocksWire.reply(version, code: code)
+        client.send(content: reply, completion: .contentProcessed { [weak self] _ in
             self?.finish(error)
         })
     }
 
     private func connected(id: Int) {
+        guard let stat, state.canForwardFast(
+            id: id, guarded: dialGuarded, route: stat.route,
+            wasGuardedDisconnectFallback: dialFallback, session: dialSession
+        ) else {
+            sendFailure(code: 2, error: "Blocked by kill switch")
+            return
+        }
         phase = .replying
         let ms = elapsedMilliseconds(since: acceptedTime)
         state.queue.async { [state] in state.opened(id: id, connectMs: ms) }
-        client.send(content: SocksWire.reply(version, code: 0), completion: .contentProcessed { [weak self] error in
+        let reply = httpConnect ? Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8) : SocksWire.reply(version, code: 0)
+        client.send(content: reply, completion: .contentProcessed { [weak self] error in
             guard let self, phase == .replying, let outbound else { return }
             if let error { finish(error.localizedDescription); return }
             phase = .splicing
             deadline?.cancel()
             deadline = nil
-            splice(from: client, to: outbound, upload: true)
+            if pendingUpload.isEmpty {
+                splice(from: client, to: outbound, upload: true)
+            } else {
+                let buffered = pendingUpload
+                pendingUpload = Data()
+                forward(buffered, eof: false, from: client, to: outbound, upload: true)
+            }
             splice(from: outbound, to: client, upload: false)
         })
     }
@@ -192,23 +293,34 @@ final class SocksSession {
         source.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, eof, error in
             guard let self, phase == .splicing else { return }
             if let error { finish("Could not read \(direction): \(error)"); return }
-            let bytes = data?.count ?? 0
-            if bytes == 0, !eof { splice(from: source, to: destination, upload: upload); return }
-            destination.send(
-                content: data, contentContext: eof ? .finalMessage : .defaultMessage, isComplete: true,
-                completion: .contentProcessed { [weak self] error in
-                    guard let self, phase == .splicing else { return }
-                    if let error { finish("Could not write \(direction): \(error)"); return }
-                    traffic.add(bytes, upload: upload)
-                    if eof {
-                        completedDirections += 1
-                        if completedDirections == 2 { finish(nil) }
-                    } else {
-                        splice(from: source, to: destination, upload: upload)
-                    }
-                }
-            )
+            forward(data, eof: eof, from: source, to: destination, upload: upload)
         }
+    }
+
+    private func forward(_ data: Data?, eof: Bool, from source: NWConnection, to destination: NWConnection, upload: Bool) {
+        guard let stat, state.canForwardFast(
+            id: stat.id, guarded: dialGuarded, route: stat.route,
+            wasGuardedDisconnectFallback: dialFallback, session: dialSession
+        ) else {
+            finish("Blocked by kill switch")
+            return
+        }
+        let bytes = data?.count ?? 0
+        if bytes == 0, !eof { splice(from: source, to: destination, upload: upload); return }
+        destination.send(
+            content: data, contentContext: eof ? .finalMessage : .defaultMessage, isComplete: true,
+            completion: .contentProcessed { [weak self] error in
+                guard let self, phase == .splicing else { return }
+                if let error { finish("Could not write \(upload ? "upload" : "download"): \(error)"); return }
+                traffic.add(bytes, upload: upload)
+                if eof {
+                    completedDirections += 1
+                    if completedDirections == 2 { finish(nil) }
+                } else {
+                    splice(from: source, to: destination, upload: upload)
+                }
+            }
+        )
     }
 
     private func finish(_ error: String?) {
@@ -220,6 +332,6 @@ final class SocksSession {
         outbound?.stateUpdateHandler = nil
         client.cancel()
         outbound?.cancel()
-        if let id = stat?.id { state.queue.async { [state] in state.finished(id: id, error: error) } }
+        if !skipFinishRecord, let id = stat?.id { state.queue.async { [state] in state.finished(id: id, error: error) } }
     }
 }

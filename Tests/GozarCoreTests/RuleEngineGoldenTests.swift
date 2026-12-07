@@ -4,7 +4,7 @@ import GozarCore
 
 @Test func routingMatchesPython() throws {
     let hosts = [
-        "company.example", "www.company.example", "x.y.corp.example.net", "DIGIKALA.SERVICES",
+        "company.example", "www.company.example", "x.y.corp.example.net", "CORP.EXAMPLE.NET",
         "shop.example", "m.shop.example", "fakecompany.example", "company.example.example.org",
         "lab.company.example", "x.lab.company.example", "company.example.",
         "claude.ai", "api.claude.ai", "CLAUDE.AI", "claude.com", "api.anthropic.com",
@@ -13,7 +13,7 @@ import GozarCore
         "test.aparat.com", "video.test.aparat.com", "filimo.com", "x.torob.com", "api.zarinpal.com",
         "eitaa.com", "bale.ai", "news.varzesh3.com", "www.youtube.com", "video.youtube.com",
         "R5.googlevideo.com", "i.ytimg.com", "static.ggpht.com", "youtube.com.example.org",
-        "CORP-MGMT01", "corp-mgmt01.corp", "corp-agent-ser", "HQ-SAFETICA-SERVER", "unknown-host",
+        "CORP-MGMT01", "corp-mgmt01.corp", "corp-agent-ser", "CORP-AGENT-SERVER", "unknown-host",
         "example.com", "sub.example.com", "a.b.example.com", "ample.com", "example.net", "www.example.net",
         "disabled.example.org", "disabled-host", "OFFICE.invalid", "Workstation.Office.Invalid",
         "a.b.office.invalid", "1.1.1.1", "203.0.113.4", "203.0.113.5", "2001:db8::1",

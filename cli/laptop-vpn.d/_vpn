@@ -14,6 +14,7 @@ _vpn() {
   local -a cmds
   cmds=(
     'on:connect and turn the system proxy on'
+    'reconnect:restart the tunnel through the same exit'
     'off:restore the proxy and disconnect'
     'status:tunnel, exit IP, Cisco (same as plain vpn)'
     'config:edit routes.json (or conn / paths), check it, apply it'
@@ -26,6 +27,9 @@ _vpn() {
     'unset:drop sites from the rules (they go through the VPN)'
     'check:which way a site goes, and by which rule'
     'domains:find the domains a site uses (--add to add them)'
+    'protection:configure time zone sync and protected domains'
+    'timezone:sync with the exit or restore the previous time zone'
+    'protected-run:run a command through the guarded HTTPS proxy'
     'docs:open the guide (Persian)'
     'watch:live: sites going through the VPN'
     'top:busiest sites through the VPN'
@@ -40,6 +44,12 @@ _vpn() {
     return
   fi
   case $words[2] in
+    protection)
+      (( CURRENT == 3 )) && _values 'action' 'show[list current settings]' 'set[save time zone sync and domains]'
+      ;;
+    timezone)
+      (( CURRENT == 3 )) && _values 'action' 'sync[verify exit and set its time zone]' 'restore[restore the previous time zone]'
+      ;;
     exits)
       _arguments '--json[print JSON]'
       ;;

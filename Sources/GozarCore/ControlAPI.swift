@@ -237,11 +237,12 @@ public struct RouterStatus: Codable, Sendable, Equatable {
     public let total: Int
     public let totals: RouterTotals
     public let probes: [ProbeStat]
+    public let protectionReady: Bool?
 
     public init(
         version: String, startedAt: Date, listenPort: Int, upstreamPort: Int, upstreamUp: Bool,
         ciscoUp: Bool, rulesLoadedAt: Date? = nil, rulesError: String? = nil, open: Int, total: Int,
-        totals: RouterTotals, probes: [ProbeStat]
+        totals: RouterTotals, probes: [ProbeStat], protectionReady: Bool? = nil
     ) {
         self.version = version
         self.startedAt = startedAt
@@ -255,6 +256,7 @@ public struct RouterStatus: Codable, Sendable, Equatable {
         self.total = total
         self.totals = totals
         self.probes = probes
+        self.protectionReady = protectionReady
     }
 
     enum CodingKeys: String, CodingKey {
@@ -266,6 +268,7 @@ public struct RouterStatus: Codable, Sendable, Equatable {
         case ciscoUp = "cisco_up"
         case rulesLoadedAt = "rules_loaded_at"
         case rulesError = "rules_error"
+        case protectionReady = "protection_ready"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -282,6 +285,7 @@ public struct RouterStatus: Codable, Sendable, Equatable {
         try values.encode(total, forKey: .total)
         try values.encode(totals, forKey: .totals)
         try values.encode(probes, forKey: .probes)
+        try values.encodeIfPresent(protectionReady, forKey: .protectionReady)
     }
 }
 
@@ -328,11 +332,13 @@ public struct Tick: Codable, Sendable, Equatable {
 
 public struct RouterInfo: Codable, Sendable, Equatable {
     public let controlPort: Int
+    public let guardedProxyPort: Int?
     public let pid: Int
     public let startedAt: Date
 
-    public init(controlPort: Int, pid: Int, startedAt: Date) {
+    public init(controlPort: Int, pid: Int, startedAt: Date, guardedProxyPort: Int? = nil) {
         self.controlPort = controlPort
+        self.guardedProxyPort = guardedProxyPort
         self.pid = pid
         self.startedAt = startedAt
     }
@@ -340,6 +346,7 @@ public struct RouterInfo: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case pid
         case controlPort = "control_port"
+        case guardedProxyPort = "guarded_proxy_port"
         case startedAt = "started_at"
     }
 }

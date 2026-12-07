@@ -103,7 +103,7 @@ enum DemoData {
                         .init(name: "tunnel", target: "1.1.1.1:443", lastMs: 186 + wave(tick, phase: 1) * 45,
                               medianMs: 181, loss: 0, samples: 30),
                         .init(name: "local", target: "aparat.com:443", lastMs: 21, medianMs: 19, loss: 0, samples: 30),
-                     ])
+                     ], protectionReady: true)
     }
 
     static func decision(_ host: String, rules: [Rule]) -> RouteDecision {

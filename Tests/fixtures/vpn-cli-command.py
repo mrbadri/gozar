@@ -51,10 +51,12 @@ elif name == "sudo":
             sys.exit(0)
 elif name == "security" and args == ["find-generic-password", "-s", "vpnuser-relay", "-a", "fixture"]:
     sys.exit(0)
-elif name == "curl" and args == [
-    "-s", "--max-time", "10", "--noproxy", "", "--socks5-hostname",
-    "127.0.0.1:18280", "https://api.ipify.org"
-]:
+elif (
+    name == "curl"
+    and args[:6] == ["-fsS", "--max-time", "10", "--noproxy", "", "--socks5-hostname"]
+    and args[6] in ("127.0.0.1:18280", "127.0.0.1:18281")
+    and args[7:] == ["https://api.ipify.org"]
+):
     print("192.0.2.1")
     sys.exit(0)
 

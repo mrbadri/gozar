@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ServersScreen: View {
     let app: AppModel
+    @Environment(\.isCompactWindow) private var compact
     @State private var rename: ExitListing.Exit?
     @State private var removal: Removal?
     @State private var monitoring = false
@@ -39,9 +40,15 @@ struct ServersScreen: View {
     var body: some View {
         ScreenPage(screen: .server) {
             Button(L.testAll, systemImage: "waveform.path") { test([], all: true) }
-                .buttonStyle(GozarButtonStyle()).disabled(app.working || app.exits.exits.isEmpty)
+                .buttonStyle(GozarButtonStyle())
+                .compactIconOnly(compact)
+                .help(L.testAll)
+                .disabled(app.working || app.exits.exits.isEmpty)
             Button(L.add, systemImage: "plus") { app.addExitPresented = true }
-                .buttonStyle(GozarButtonStyle(prominent: true)).disabled(app.working)
+                .buttonStyle(GozarButtonStyle(prominent: true))
+                .compactIconOnly(compact)
+                .help(L.addExit)
+                .disabled(app.working)
                 .accessibilityLabel(L.addExit)
         } content: {
             PageScroll {
@@ -106,9 +113,15 @@ struct ServersScreen: View {
                 }
                 Spacer(minLength: 6)
                 Button(L.updateSubscription, systemImage: "arrow.clockwise") { app.mutateExit(.updateSubscription(subscription.id)) }
-                    .buttonStyle(GozarButtonStyle()).disabled(app.working)
+                    .buttonStyle(GozarButtonStyle())
+                    .compactIconOnly(compact)
+                    .help(L.updateSubscription)
+                    .disabled(app.working)
                 Button(L.removeSubscription, systemImage: "trash") { removal = .subscription(subscription) }
-                    .buttonStyle(GozarButtonStyle()).disabled(app.working || containsActive)
+                    .buttonStyle(GozarButtonStyle())
+                    .compactIconOnly(compact)
+                    .help(L.removeSubscription)
+                    .disabled(app.working || containsActive)
             }
             if let message = subscription.error { InlineIssue(message: publicExitError(message)) }
             if !children.isEmpty { exitGrid(children) }
@@ -123,7 +136,10 @@ struct ServersScreen: View {
     }
 
     private func exitGrid(_ exits: [ExitListing.Exit]) -> some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: 3), spacing: 12) {
+        let columns = compact
+            ? [GridItem(.flexible(), spacing: 12, alignment: .top)]
+            : Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: 3)
+        return LazyVGrid(columns: columns, spacing: 12) {
             ForEach(exits) { item in
                 ExitCard(exit: item, active: item.id == app.exits.active, reading: app.exitTests[item.id],
                          busy: app.working, testing: app.testingExits.contains(item.id), snapshot: app.snapshot,

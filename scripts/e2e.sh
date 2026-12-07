@@ -374,6 +374,52 @@ mv "$tmp/routes.good" "$tmp/routes.json"
 [[ "$(api -X POST -o /dev/null -w '%{http_code}' "$api_url/v1/reload")" == 204 ]]
 printf 'Status and domains matched traffic; malformed rules kept the last good configuration\n'
 
+# Protected requests must stop before reaching even a working SOCKS upstream.
+.build/release/gozarctl protection-set true vpn.test claude.ai >/dev/null
+[[ "$(api -X POST -o /dev/null -w '%{http_code}' "$api_url/v1/reload")" == 204 ]]
+api "$api_url/v1/check?host=api.Claude.ai." | /usr/bin/python3 -c '
+import json, sys
+assert json.load(sys.stdin)["rule"] == "Kill switch"
+'
+if socks http://vpn.test:18088/small >/dev/null 2>"$tmp/protection.error"; then
+    printf 'An unverified protected domain unexpectedly connected\n' >&2
+    exit 1
+fi
+grep -qi 'SOCKS5.*(2)' "$tmp/protection.error"
+guarded_port=$(/usr/bin/plutil -extract guarded_proxy_port raw -o - "$tmp/router.json")
+[[ "$guarded_port" != 18080 && "$guarded_port" != 18081 && "$guarded_port" != 18090 ]]
+if curl -qfsS --noproxy '' --proxy "http://127.0.0.1:$guarded_port" --max-time 2 -o /dev/null \
+        https://unlisted.test:18088/small 2>"$tmp/connect.error"; then
+    printf 'An unverified protected command unexpectedly connected\n' >&2
+    exit 1
+fi
+grep -q '403' "$tmp/connect.error"
+[[ "$(socks http://localhost:18088/small)" == small ]]
+[[ "$(sed -n '/^CONNECT vpn.test:18088$/p' "$tmp/upstream.out" | wc -l | tr -d ' ')" == 1 ]]
+
+touch "$tmp/guarded-disconnect"
+[[ "$(socks http://localhost.:18088/small)" == small ]]
+[[ "$(api "$api_url/v1/check?host=192.0.2.1" | /usr/bin/plutil -extract route raw -o - -)" == direct ]]
+if socks http://vpn.test:18088/small >/dev/null 2>"$tmp/protection.error"; then
+    printf 'A protected hostname unexpectedly connected after disconnect\n' >&2
+    exit 1
+fi
+grep -qi 'SOCKS5.*(2)' "$tmp/protection.error"
+.build/release/gozarctl protection-set true host:192.0.2.0/24 >/dev/null
+[[ "$(api -X POST -o /dev/null -w '%{http_code}' "$api_url/v1/reload")" == 204 ]]
+[[ "$(api "$api_url/v1/check?host=192.0.2.1" | /usr/bin/plutil -extract rule raw -o - -)" == 'Kill switch' ]]
+[[ "$(api "$api_url/v1/check?host=%3A%3Affff%3Ac000%3A201" | /usr/bin/plutil -extract rule raw -o - -)" == 'Kill switch' ]]
+[[ "$(api "$api_url/v1/check?host=198.51.100.1" | /usr/bin/plutil -extract route raw -o - -)" == direct ]]
+if socks http://192.0.2.1:18088/small >/dev/null 2>"$tmp/protection.error"; then
+    printf 'A protected CIDR unexpectedly connected after disconnect\n' >&2
+    exit 1
+fi
+grep -qi 'SOCKS5.*(2)' "$tmp/protection.error"
+rm "$tmp/guarded-disconnect"
+.build/release/gozarctl protection-set false >/dev/null
+[[ "$(api -X POST -o /dev/null -w '%{http_code}' "$api_url/v1/reload")" == 204 ]]
+printf 'The kill switch rejected protected SOCKS and CONNECT requests and preserved ordinary traffic when disconnected\n'
+
 kill "$upstream_pid"
 wait "$upstream_pid" 2>/dev/null || true
 upstream_pid=""
@@ -419,7 +465,7 @@ printf 'Router e2e passed on loopback ports 18080, 18081, 18088, 18089, 18090 an
     done
     cat >"$cli_bin/vpn-router" <<'SH'
 #!/bin/sh
-exec "$GOZAR_TEST_ROUTER" "$@" --no-probes
+exec "$GOZAR_TEST_ROUTER" "$@" --http-port 18282 --no-probes
 SH
     chmod +x "$cli_bin/vpn-router"
 
@@ -517,14 +563,14 @@ PY
     for file in loop.pid router.pid router.json proxy-before; do
         [[ ! -e "$LAPTOP_VPN_STATE/$file" ]]
     done
-    for port in 18280 18281 18290; do
+    for port in 18280 18281 18282 18290; do
         if nc -z -w 1 127.0.0.1 "$port" >/dev/null 2>&1; then
             printf 'Port %s survived vpn off\n' "$port" >&2
             exit 1
         fi
     done
     vpn_pgid=""
-    printf 'CLI off stopped both supervisors and children and closed ports 18280, 18281 and 18290\n'
+    printf 'CLI off stopped both supervisors and children and closed ports 18280, 18281, 18282 and 18290\n'
 
     /usr/bin/python3 - "$GOZAR_TEST_CALLS" <<'PY'
 import json

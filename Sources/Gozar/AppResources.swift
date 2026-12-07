@@ -14,6 +14,16 @@ enum AppResources {
 
     static let icon: NSImage? = NSImage(contentsOf: resources.appendingPathComponent(isPackaged ? "AppIcon.icns" : "icon-1024.png"))
 
+    /// The MCP server ships next to the app binary, so agents can be pointed at it.
+    static let mcpServerPath: String = {
+        let executable = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
+        return executable.deletingLastPathComponent().appendingPathComponent("gozar-mcp").path
+    }()
+
+    static var mcpCommand: String { "claude mcp add gozar -- \"\(mcpServerPath)\"" }
+
+    static var mcpAvailable: Bool { FileManager.default.isExecutableFile(atPath: mcpServerPath) }
+
     static func registerFonts() {
         for weight in ["Regular", "Medium", "SemiBold", "Bold"] {
             let url = resources.appendingPathComponent("fonts/Vazirmatn-\(weight).ttf")

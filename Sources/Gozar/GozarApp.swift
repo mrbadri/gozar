@@ -30,14 +30,17 @@ enum GozarMain {
 @MainActor
 struct GozarApp: App {
     @State private var app = AppModel(demo: CommandLine.arguments.contains("--demo"))
+    @State private var mainWindow: NSWindow?
 
     var body: some Scene {
         Window(L.appName, id: "main") {
-            Workspace(app: app)
-                .frame(minWidth: 1180, minHeight: 760)
+            Workspace(app: app, onToggleExpand: toggleWindowExpand)
+                .frame(minWidth: 380, minHeight: 680)
+                .preferredColorScheme(.dark)
                 .background {
-                    WindowObserver { window, visible, closing in
-                        app.updateWindowVisibility(visible)
+                    WindowObserver { window, visible, active, closing in
+                        if mainWindow !== window { mainWindow = window }
+                        app.updateWindowVisibility(visible, active: active)
                         if closing || !window.isVisible && !window.isMiniaturized {
                             NSApp.setActivationPolicy(.accessory)
                         } else if visible {
@@ -49,7 +52,7 @@ struct GozarApp: App {
                 .gozarLocale()
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1280, height: 800)
+        .defaultSize(width: 410, height: 800)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button(L.addSite) { app.addSitePresented = true }
@@ -58,6 +61,10 @@ struct GozarApp: App {
                 Button(L.addExit) { app.addExitPresented = true }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
                     .disabled(app.setupPresented || app.addSitePresented)
+            }
+            CommandGroup(after: .windowSize) {
+                Button(L.expandWindow) { toggleWindowExpand() }
+                    .keyboardShortcut("f", modifiers: [.command, .shift])
             }
             CommandGroup(replacing: .appInfo) {
                 Button(L.about) { app.about = true }
@@ -74,6 +81,18 @@ struct GozarApp: App {
             MenuIndicator(app: app)
         }
         .menuBarExtraStyle(.window)
+    }
+
+    private func toggleWindowExpand() {
+        guard let window = mainWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.canBecomeKey }) else { return }
+        let visible = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let isCompact = window.frame.width < 820
+        let targetWidth: CGFloat = isCompact ? min(1220, visible.width - 40) : 410
+        let targetHeight: CGFloat = isCompact ? min(820, visible.height - 40) : min(800, visible.height - 40)
+        let originX = max(visible.minX, min(visible.maxX - targetWidth, window.frame.midX - targetWidth / 2))
+        let originY = max(visible.minY, min(visible.maxY - targetHeight, window.frame.midY - targetHeight / 2))
+        let target = NSRect(x: originX, y: originY, width: targetWidth, height: targetHeight)
+        window.setFrame(target, display: true, animate: true)
     }
 }
 
@@ -95,12 +114,12 @@ enum Screen: String, CaseIterable, Identifiable {
 
     var symbol: String {
         switch self {
-        case .overview: "rectangle.grid.2x2"
+        case .overview: "house.fill"
         case .live: "waveform.path"
         case .domains: "globe"
         case .rules: "point.topleft.down.to.point.bottomright.curvepath"
         case .server: "server.rack"
-        case .settings: "gearshape"
+        case .settings: "gearshape.fill"
         }
     }
 }
@@ -108,13 +127,37 @@ enum Screen: String, CaseIterable, Identifiable {
 struct Workspace: View {
     @Bindable var app: AppModel
     var previewScreen: Screen?
+    var onToggleExpand: () -> Void = {}
 
     var body: some View {
-        HStack(spacing: 0) {
-            WorkspaceSidebar(app: app, screen: previewScreen ?? app.destination)
-            Rectangle().fill(.primary.opacity(0.07)).frame(width: 1)
-            DetailScreen(app: app, screen: previewScreen ?? app.destination)
-                .padding(.top, 30)
+        GeometryReader { geo in
+            let compact = geo.size.width < 820
+            let current = previewScreen ?? app.destination
+
+            Group {
+                if compact {
+                    ZStack(alignment: .bottom) {
+                        DetailScreen(app: app, screen: current)
+                            .padding(.top, 28)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        FloatingPillDock(selected: current) { target in
+                            app.destination = target
+                        }
+                        .padding(.bottom, 16)
+                    }
+                } else {
+                    HStack(spacing: 0) {
+                        WorkspaceSidebar(app: app, screen: current, onCollapse: onToggleExpand)
+                        Rectangle().fill(.white.opacity(0.06)).frame(width: 1)
+                        DetailScreen(app: app, screen: current)
+                            .padding(.top, 30)
+                    }
+                }
+            }
+            .environment(\.isCompactWindow, compact)
+            .environment(\.toggleWindowExpand, onToggleExpand)
+            .environment(\.isWindowVisible, previewScreen != nil || app.windowVisible)
+            .environment(\.isWindowActive, previewScreen != nil || app.windowActive)
         }
         .background { WindowBackdrop() }
         .animation(Theme.motion, value: app.destination)
@@ -123,19 +166,79 @@ struct Workspace: View {
         .sheet(isPresented: $app.setupPresented) { SetupWizard(app: app).gozarLocale() }
         .sheet(isPresented: $app.addExitPresented) { AddExitSheet(app: app).gozarLocale() }
         .sheet(isPresented: $app.addSitePresented) { AddSiteSheet(app: app).gozarLocale() }
+        .sheet(isPresented: $app.groupsPresented) { GroupsManagerSheet(app: app).gozarLocale() }
+    }
+}
+
+private struct FloatingPillDock: View {
+    let selected: Screen
+    let select: (Screen) -> Void
+    @State private var hovering: Screen?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(Screen.allCases) { item in
+                let isSelected = item == selected
+                Button {
+                    select(item)
+                } label: {
+                    Image(systemName: item.symbol)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(isSelected ? .white : .secondary)
+                        .frame(width: 40, height: 40)
+                        .background {
+                            Circle()
+                                .fill(isSelected ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.hex(0x212127)))
+                        }
+                        .overlay {
+                            Circle()
+                                .strokeBorder(isSelected ? .white.opacity(0.24) : .white.opacity(0.06), lineWidth: 1)
+                        }
+                        .shadow(color: isSelected ? Theme.vpn.opacity(0.45) : .clear, radius: 10, y: 3)
+                        .scaleEffect(hovering == item ? 1.07 : 1)
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering = $0 ? item : (hovering == item ? nil : hovering) }
+                .help(item.title)
+                .accessibilityLabel(item.title)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Theme.hex(0x141418).opacity(0.95), in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(.linearGradient(colors: [.white.opacity(0.12), .white.opacity(0.03)],
+                                            startPoint: .top, endPoint: .bottom))
+        }
+        .shadow(color: .black.opacity(0.55), radius: 22, y: 10)
     }
 }
 
 private struct WorkspaceSidebar: View {
     let app: AppModel
     let screen: Screen
+    var onCollapse: () -> Void = {}
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            SidebarBrand()
-                .padding(.horizontal, 8)
-                .padding(.bottom, 24)
+            HStack(spacing: 8) {
+                SidebarBrand()
+                Button(action: onCollapse) {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(.white.opacity(0.06), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help(L.collapseWindow)
+                .accessibilityLabel(L.collapseWindow)
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 22)
             ForEach(Screen.allCases) { item in
                 Button {
                     app.destination = item
@@ -163,8 +266,8 @@ private struct WorkspaceSidebar: View {
         Card(padding: 12) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    HealthDot(color: app.on ? Theme.good : app.problem ? Theme.failed : .secondary, size: 6)
-                    Text(app.on ? L.connected : app.problem ? L.problem : L.disconnected)
+                    HealthDot(color: app.connecting ? Theme.vpn : app.on ? Theme.good : app.problem ? Theme.failed : .secondary, size: 6)
+                    Text(app.connecting ? L.connecting : app.on ? L.connected : app.problem ? L.problem : L.disconnected)
                         .font(Theme.type(.caption, .semibold))
                 }
                 Text(app.exits.activeExit?.name ?? L.noActiveExit)
@@ -257,17 +360,17 @@ struct DetailScreen: View {
 }
 
 struct WindowObserver: NSViewRepresentable {
-    let update: (NSWindow, Bool, Bool) -> Void
+    let update: (NSWindow, Bool, Bool, Bool) -> Void
 
     func makeNSView(context: Context) -> Probe { Probe(update: update) }
     func updateNSView(_ nsView: Probe, context: Context) { nsView.update = update }
 
     @MainActor
     final class Probe: NSView {
-        var update: (NSWindow, Bool, Bool) -> Void
+        var update: (NSWindow, Bool, Bool, Bool) -> Void
         private var observers: [NSObjectProtocol] = []
 
-        init(update: @escaping (NSWindow, Bool, Bool) -> Void) {
+        init(update: @escaping (NSWindow, Bool, Bool, Bool) -> Void) {
             self.update = update
             super.init(frame: .zero)
         }
@@ -281,7 +384,8 @@ struct WindowObserver: NSViewRepresentable {
             observers.removeAll()
             guard let window else { return }
 
-            for name in [NSWindow.didBecomeKeyNotification, NSWindow.didChangeOcclusionStateNotification,
+            for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                         NSWindow.didChangeOcclusionStateNotification,
                          NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
                          NSWindow.willCloseNotification] {
                 observers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self, weak window] note in
@@ -290,14 +394,28 @@ struct WindowObserver: NSViewRepresentable {
                         guard let self, let window else { return }
                         let closing = note.name == NSWindow.willCloseNotification
                         let visible = !closing && window.occlusionState.contains(.visible) && !window.isMiniaturized
-                        self.update(window, visible, closing)
+                        let active = visible && window.isKeyWindow && NSApp.isActive
+                        self.update(window, visible, active, closing)
+                    }
+                })
+            }
+
+            for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+                observers.append(center.addObserver(forName: name, object: NSApp, queue: .main) { [weak self, weak window] _ in
+                    Task { @MainActor in
+                        guard let self, let window else { return }
+                        let visible = window.isVisible && window.occlusionState.contains(.visible) && !window.isMiniaturized
+                        let active = visible && window.isKeyWindow && NSApp.isActive
+                        self.update(window, visible, active, false)
                     }
                 })
             }
 
             Task { @MainActor [weak self, weak window] in
                 guard let self, let window else { return }
-                self.update(window, window.occlusionState.contains(.visible) && !window.isMiniaturized, false)
+                let visible = window.occlusionState.contains(.visible) && !window.isMiniaturized
+                let active = visible && window.isKeyWindow && NSApp.isActive
+                self.update(window, visible, active, false)
             }
         }
 
@@ -320,17 +438,18 @@ struct Feedback: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
+        let showWorking = app.working && !(app.connecting && (menu || app.destination == .overview))
         content
             .overlay(alignment: .top) {
-                if app.working || app.toast != nil {
+                if showWorking || app.toast != nil {
                     HStack(spacing: 9) {
-                        if app.working {
+                        if showWorking {
                             ProgressView().controlSize(.small).accessibilityLabel(L.working)
                         } else {
                             Image(systemName: app.toastFailed ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
                                 .foregroundStyle(app.toastFailed ? Theme.failed : Theme.good).accessibilityHidden(true)
                         }
-                        Text(app.working ? app.outputLine.isEmpty ? L.working : app.outputLine : app.toast ?? "")
+                        Text(showWorking ? app.outputLine.isEmpty ? L.working : app.outputLine : app.toast ?? "")
                             .font(Theme.type(.callout, .medium))
                             .lineLimit(2)
                             .textSelection(.enabled)
@@ -345,7 +464,7 @@ struct Feedback: ViewModifier {
                     .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
             }
-            .animation(reduceMotion ? nil : Theme.motion, value: app.working)
+            .animation(reduceMotion ? nil : Theme.motion, value: showWorking)
             .animation(reduceMotion ? nil : Theme.motion, value: app.toast)
             .sheet(isPresented: Binding(get: { app.failure != nil && app.windowVisible != menu }, set: { visible in
                 if !visible { app.failure = nil }

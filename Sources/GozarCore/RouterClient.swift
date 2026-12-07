@@ -1,8 +1,11 @@
+import Darwin
 import Foundation
+import os
 
 public struct RouterClient: Sendable {
     private let paths: StatePaths
     private let session: URLSession
+    private let credentials = CredentialCache()
     private static let noRedirect = NoRedirect()
 
     public init(paths: StatePaths = .resolve(), session: URLSession? = nil) {
@@ -45,32 +48,39 @@ public struct RouterClient: Sendable {
                 do {
                     var request = try request("/v1/events")
                     request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    let (bytes, response) = try await session.bytes(for: request, delegate: Self.noRedirect)
-                    defer { bytes.task.cancel() }
-                    try Self.validate(response)
+
+                    let chunks = AsyncThrowingStream<Data, Error>(bufferingPolicy: .bufferingOldest(128)) { chunkCont in
+                        let delegate = SSEDataDelegate(continuation: chunkCont)
+                        let dataTask = session.dataTask(with: request)
+                        dataTask.delegate = delegate
+                        chunkCont.onTermination = { _ in dataTask.cancel() }
+                        dataTask.resume()
+                    }
 
                     var parser = RouterEventParser()
                     var line: [UInt8] = []
                     var followsCR = false
                     // Empty lines delimit events, so preserve them when splitting the stream.
-                    for try await byte in bytes {
-                        if byte == 10, followsCR {
-                            followsCR = false
-                            continue
-                        }
-                        followsCR = byte == 13
-                        guard byte == 10 || byte == 13 else {
-                            line.append(byte)
-                            continue
-                        }
-                        let event = try parser.consume(String(decoding: line, as: UTF8.self))
-                        line.removeAll(keepingCapacity: true)
-                        guard let event else { continue }
-                        switch continuation.yield(event) {
-                        case .enqueued: break
-                        case .dropped: throw ClientError.slowConsumer
-                        case .terminated: return
-                        @unknown default: return
+                    for try await chunk in chunks {
+                        for byte in chunk {
+                            if byte == 10, followsCR {
+                                followsCR = false
+                                continue
+                            }
+                            followsCR = byte == 13
+                            guard byte == 10 || byte == 13 else {
+                                line.append(byte)
+                                continue
+                            }
+                            let event = try parser.consume(String(decoding: line, as: UTF8.self))
+                            line.removeAll(keepingCapacity: true)
+                            guard let event else { continue }
+                            switch continuation.yield(event) {
+                            case .enqueued: break
+                            case .dropped: throw ClientError.slowConsumer
+                            case .terminated: return
+                            @unknown default: return
+                            }
                         }
                     }
                     continuation.finish()
@@ -90,16 +100,12 @@ public struct RouterClient: Sendable {
     }
 
     private func request(_ path: String, query: [URLQueryItem] = []) throws -> URLRequest {
-        let info = try ControlAPI.makeDecoder().decode(RouterInfo.self, from: Data(contentsOf: paths.routerInfo))
-        guard (1024...65_535).contains(info.controlPort) else { throw ClientError.badPort }
-
-        let token = try String(contentsOf: paths.routerToken, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard token.utf8.count == 64, token.utf8.allSatisfy(Self.isHexDigit) else { throw ClientError.badToken }
+        let (port, token) = try credentials.load(paths: paths)
 
         var components = URLComponents()
         components.scheme = "http"
         components.host = "127.0.0.1"
-        components.port = info.controlPort
+        components.port = port
         components.path = path
         if !query.isEmpty { components.queryItems = query }
         guard let url = components.url else { throw ClientError.badPort }
@@ -117,6 +123,102 @@ public struct RouterClient: Sendable {
     private static func validate(_ response: URLResponse, expected: Int = 200) throws {
         guard let response = response as? HTTPURLResponse else { throw ClientError.invalidResponse }
         guard response.statusCode == expected else { throw ClientError.httpStatus(response.statusCode) }
+    }
+
+    private final class CredentialCache: @unchecked Sendable {
+        private struct Stamp: Equatable {
+            let mtimeSec: Int
+            let mtimeNsec: Int
+            let inode: UInt64
+
+            init?(_ url: URL) {
+                var st = Darwin.stat()
+                guard stat(url.path, &st) == 0 else { return nil }
+                mtimeSec = st.st_mtimespec.tv_sec
+                mtimeNsec = st.st_mtimespec.tv_nsec
+                inode = UInt64(st.st_ino)
+            }
+        }
+
+        private struct Entry {
+            var infoStamp: Stamp?
+            var tokenStamp: Stamp?
+            var port: Int = 0
+            var token: String = ""
+        }
+
+        private let lock = OSAllocatedUnfairLock(initialState: Entry())
+
+        func load(paths: StatePaths) throws -> (Int, String) {
+            let infoStamp = Stamp(paths.routerInfo)
+            let tokenStamp = Stamp(paths.routerToken)
+            if let cached = lock.withLock({ state -> (Int, String)? in
+                guard let infoStamp, let tokenStamp,
+                      state.infoStamp == infoStamp, state.tokenStamp == tokenStamp,
+                      state.port != 0, !state.token.isEmpty else { return nil }
+                return (state.port, state.token)
+            }) {
+                return cached
+            }
+
+            let info = try ControlAPI.makeDecoder().decode(RouterInfo.self, from: Data(contentsOf: paths.routerInfo))
+            guard (1024...65_535).contains(info.controlPort) else { throw ClientError.badPort }
+
+            let token = try String(contentsOf: paths.routerToken, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard token.utf8.count == 64, token.utf8.allSatisfy(RouterClient.isHexDigit) else { throw ClientError.badToken }
+
+            let latestInfo = Stamp(paths.routerInfo) ?? infoStamp
+            let latestToken = Stamp(paths.routerToken) ?? tokenStamp
+            lock.withLock { state in
+                state.infoStamp = latestInfo
+                state.tokenStamp = latestToken
+                state.port = info.controlPort
+                state.token = token
+            }
+            return (info.controlPort, token)
+        }
+    }
+
+    private final class SSEDataDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let continuation: AsyncThrowingStream<Data, Error>.Continuation
+
+        init(continuation: AsyncThrowingStream<Data, Error>.Continuation) {
+            self.continuation = continuation
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            do {
+                try RouterClient.validate(response)
+                completionHandler(.allow)
+            } catch {
+                continuation.finish(throwing: error)
+                completionHandler(.cancel)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            continuation.yield(data)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error {
+                continuation.finish(throwing: error)
+            } else {
+                continuation.finish()
+            }
+        }
     }
 
     private enum ClientError: LocalizedError {

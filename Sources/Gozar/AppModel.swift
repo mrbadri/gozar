@@ -12,11 +12,14 @@ final class AppModel {
     let snapshot: Bool
     let paths = StatePaths.resolve()
     var windowVisible = false
+    var windowActive = false
+    var menuVisible = false
     private(set) var vpn = VPNStatus()
     private(set) var router: RouterStatus?
     private(set) var totals = RouterTotals()
     private(set) var domains: [DomainStat] = []
     private(set) var rules: [Rule] = []
+    private(set) var groups: [DomainGroup] = DomainGroup.builtInDefaults
     private(set) var exits = ExitListing()
     private(set) var exitsFailure: String?
     private(set) var exitTests: [String: ExitTestResult] = [:]
@@ -24,9 +27,16 @@ final class AppModel {
     var setupPresented = false
     var addExitPresented = false
     var addSitePresented = false
-    var destination: Screen = .overview
+    var groupsPresented = false
+    var destination: Screen = .overview {
+        didSet {
+            if destination == .live, !paused { syncRowsVisible() }
+        }
+    }
     private(set) var rulesFailure: String?
     private(set) var statusFailure: String?
+    private(set) var guardInfo: GuardInfo?
+    private(set) var guardCheck: GuardCheck = .idle
     private(set) var grafana: GrafanaResponse?
     private(set) var grafanaFailure: String?
     private(set) var hasToken = false
@@ -34,6 +44,7 @@ final class AppModel {
     private(set) var loginEnabled = false
     private(set) var working = false
     private(set) var connecting = false
+    private(set) var connectedSince: Date?
     private(set) var outputLine = ""
     private(set) var toast: String?
     private(set) var toastFailed = false
@@ -48,8 +59,10 @@ final class AppModel {
 
     private(set) var paused = false
     private(set) var unseen = 0
-    private var rows: [Int: ConnStat] = [:]
-    private var frozenRows: [ConnStat] = []
+    private(set) var rowsVisible: [ConnStat] = []
+    @ObservationIgnored private var rows: [Int: ConnStat] = [:]
+    @ObservationIgnored private var frozenRows: [ConnStat] = []
+    @ObservationIgnored private var rowsDirty = false
     private var routeRates: [Route: [MetricPoint]] = [:]
     private var domainRates: [String: [MetricPoint]] = [:]
     private var probeHistory: [String: [MetricPoint]] = [:]
@@ -64,6 +77,8 @@ final class AppModel {
     @ObservationIgnored private var routerStart: Date?
     @ObservationIgnored private var actionID: UUID?
     @ObservationIgnored private var toastID = UUID()
+    @ObservationIgnored private var vpnPollCount = 0
+    @ObservationIgnored private var exitsPollCount = 0
 
     private let defaults = UserDefaults.standard
     private let grafanaClient = GrafanaClient()
@@ -73,18 +88,28 @@ final class AppModel {
     private var demoTick = 0
     private var demoDraft = DemoData.connection
 
-    var on: Bool { vpn.socks && vpn.proxy }
+    private var isAnyUIVisible: Bool { windowVisible || menuVisible }
+    var on: Bool { vpn.loop && vpn.socks && vpn.proxy }
     var problem: Bool {
         statusFailure != nil || (!on && (vpn.loop || vpn.stopped != nil)) ||
-            (on && vpn.router.enabled && router == nil) || (router?.upstreamUp == false && on)
+            (on && vpn.router.enabled && router == nil) || tunnelRecoveryMessage != nil
+    }
+
+    var tunnelRecoveryMessage: String? {
+        guard vpn.loop, !connecting else { return nil }
+        switch guardInfo?.tunnelHealth {
+        case .stalled: return L.tunnelStalled
+        case .reconnecting: return L.tunnelReconnecting
+        case nil: break
+        }
+        if router?.upstreamUp == false { return L.tunnelUnavailable }
+        if router?.protectionReady == false {
+            return guardInfo?.sessionMatches == true ? L.guardExitUnverified : L.guardSessionPending
+        }
+        return nil
     }
 
     var classic: Bool { on && !vpn.router.enabled && router == nil }
-    var rowsVisible: [ConnStat] {
-        paused ? frozenRows : rows.values.sorted {
-            ($0.startedAt, $0.id) > ($1.startedAt, $1.id)
-        }
-    }
 
     var topDomains: [DomainStat] { domains.sorted { $0.rateDown > $1.rateDown } }
     var box: [String: String] { grafana?.series["box"]?.first?.labels ?? [:] }
@@ -106,9 +131,11 @@ final class AppModel {
         grafanaURL = self.demo ? defaultGrafana : defaults.string(forKey: "grafanaURL") ?? defaultGrafana
         menuRate = self.demo ? true : defaults.object(forKey: "menuRate") as? Bool ?? true
         if self.demo { seedDemo(at: snapshot ? DemoData.reference : Date()) }
+        else { loadGroups() }
     }
 
     func start() {
+        syncConnectedSince()
         guard tasks.isEmpty, !snapshot else { return }
         if demo {
             poll(every: 1) { app in app.advanceDemo() }
@@ -119,10 +146,17 @@ final class AppModel {
         let configured = FileManager.default.fileExists(atPath: paths.connection.path)
         setupPresented = !configured || setupHasNoExits
         poll(every: 2) { await $0.refreshRouter() }
-        poll(every: 3) { await $0.refreshDomains() }
-        poll(every: 15) { await $0.refreshVPN() }
+        poll(every: 3) { await $0.refreshGuard() }
+        poll(every: 3) {
+            if $0.isAnyUIVisible { await $0.refreshDomains() }
+        }
+        poll(every: 15) { await $0.refreshVPN(periodic: true) }
         poll(every: 15) {
-            if !$0.working { await $0.refreshExits() }
+            let count = $0.exitsPollCount
+            $0.exitsPollCount = count &+ 1
+            if !$0.working && ($0.isAnyUIVisible || count.isMultiple(of: 4)) {
+                await $0.refreshExits()
+            }
         }
         tasks.append(Task { [weak self] in await self?.stream() })
         tasks.append(Task { [weak self] in await self?.refreshRules() })
@@ -136,10 +170,40 @@ final class AppModel {
         scheduleGrafana()
     }
 
-    func updateWindowVisibility(_ visible: Bool) {
-        guard windowVisible != visible else { return }
+    func updateWindowVisibility(_ visible: Bool, active: Bool) {
+        let visChanged = windowVisible != visible
+        let actChanged = windowActive != active
+        guard visChanged || actChanged else { return }
         windowVisible = visible
-        if !demo { scheduleGrafana() }
+        windowActive = active
+        if !demo && visChanged {
+            scheduleGrafana()
+            if visible {
+                if destination == .live, !paused { syncRowsVisible() }
+                Task {
+                    await refreshDomains()
+                    if vpn.exitIP == nil { await refreshVPN() }
+                }
+            }
+        }
+    }
+
+    func updateMenuVisibility(_ visible: Bool) {
+        guard menuVisible != visible else { return }
+        menuVisible = visible
+        if !demo && visible {
+            Task {
+                await refreshDomains()
+                if vpn.exitIP == nil { await refreshVPN() }
+            }
+        }
+    }
+
+    private func syncRowsVisible() {
+        rowsDirty = false
+        rowsVisible = rows.values.sorted {
+            ($0.startedAt, $0.id) > ($1.startedAt, $1.id)
+        }
     }
 
     func routeHistory(_ route: Route) -> [MetricPoint] { routeRates[route] ?? [] }
@@ -152,7 +216,9 @@ final class AppModel {
             paused = false
             frozenRows.removeAll()
             unseen = 0
+            syncRowsVisible()
         } else {
+            syncRowsVisible()
             frozenRows = rowsVisible
             paused = true
         }
@@ -164,6 +230,9 @@ final class AppModel {
     }
 
     func backToNormal() { vpnAction(["on"], connecting: true) }
+    func reconnectTunnel() { vpnAction(["reconnect"], connecting: true) }
+    func restoreTimezone() { vpnAction(["timezone", "restore"], showToast: true) }
+    func syncTimezone() { vpnAction(["timezone", "sync"], showToast: true) }
     func resetHostKey() { vpnAction(["reset-hostkey"], showToast: true) }
     func forgetPassword() { vpnAction(["forget"], showToast: true) }
 
@@ -252,11 +321,38 @@ final class AppModel {
                 self.settingsRevision += 1
                 return
             }
+            if !draft.routerEnabled, try !self.loadProtection().domains.isEmpty {
+                throw AppError(L.protectionRequiresRouter)
+            }
             try await self.writeConnection(draft, original: original, using: cli)
 
             // The CLI's apply also handles restarting the tunnel when ports change.
             _ = try await cli.run(["apply"], progress: progress).checked()
             await self.refreshVPN()
+        }
+    }
+
+    func loadProtection() throws -> ProtectionSettings {
+        if demo { return try .init() }
+        return try ProtectionSettings.load(at: paths.protection)
+    }
+
+    func saveProtection(syncTimezone: Bool, domains: [String]) {
+        perform(showToast: true) { cli, progress in
+            let existing = try? ProtectionSettings.load(at: self.paths.protection)
+            let claudeHosts: [String] = Set(ProtectionSettings.claudeDomains).isSubset(of: Set(domains))
+                ? ProtectionSettings.claudeHosts : []
+            let protection = try ProtectionSettings(
+                syncTimezone: syncTimezone, domains: domains, hosts: existing?.hosts ?? claudeHosts)
+            guard !self.demo else { return }
+            defer { self.settingsRevision += 1 }
+            let hostArguments = protection.hosts.map { "host:\($0)" }
+            let result = await cli.run(
+                ["protection", "set", String(protection.syncTimezone)] + protection.domains + hostArguments,
+                progress: progress)
+            await self.refreshVPN()
+            await self.refreshRouter()
+            _ = try result.checked()
         }
     }
 
@@ -398,8 +494,10 @@ final class AppModel {
                 }
                 if showToast { announce(L.applied) }
             } catch {
-                if showToast { announce(error.localizedDescription, failed: true) }
-                else { failure = error.localizedDescription }
+                let detail = error.localizedDescription
+                let message = detail.contains("is taken by something else") ? L.tunnelPortConflict + "\n\n" + detail : detail
+                if showToast { announce(message, failed: true) }
+                else { failure = message }
                 if !demo { await refreshRules() }
             }
         }
@@ -411,13 +509,15 @@ final class AppModel {
                 switch args.first {
                 case "off":
                     self.vpn = VPNStatus(router: .init(enabled: self.demoDraft.routerEnabled, running: false))
+                    self.syncConnectedSince()
                     self.clearRouterData()
-                case "on", "try":
+                case "on", "try", "reconnect":
                     self.vpn = DemoData.status
                     self.vpn.router.enabled = self.demoDraft.routerEnabled
                     self.vpn.router.running = self.demoDraft.routerEnabled
                     self.vpn.via = args.count > 1 ? args[1] : nil
                     if let via = self.vpn.via { self.vpn.exitIP = via }
+                    self.syncConnectedSince()
                     if self.vpn.router.enabled { self.advanceDemo() }
                 default: break
                 }
@@ -446,6 +546,8 @@ final class AppModel {
         }
     }
 
+    func notify(_ message: String) { announce(message) }
+
     private func announce(_ message: String, failed: Bool = false) {
         let id = UUID()
         toastID = id
@@ -468,15 +570,31 @@ final class AppModel {
         })
     }
 
-    private func refreshVPN() async {
+    private func syncConnectedSince(at now: Date = Date()) {
+        if on {
+            if connectedSince == nil { connectedSince = now }
+        } else {
+            connectedSince = nil
+        }
+    }
+
+    private func refreshVPN(periodic: Bool = false) async {
         let request = UUID()
         statusReadID = request
-        let result = await cli.run(["status", "--json"])
+        let count = vpnPollCount
+        if periodic { vpnPollCount = count &+ 1 }
+        let skipIP = periodic && !isAnyUIVisible && vpn.exitIP != nil && on && !count.isMultiple(of: 4)
+        let args = skipIP ? ["status", "--json", "--no-ip"] : ["status", "--json"]
+        let result = await cli.run(args)
         guard statusReadID == request else { return }
         do {
-            let updated = try result.decode(VPNStatus.self)
+            var updated = try result.decode(VPNStatus.self)
+            if skipIP, updated.loop, updated.socks, updated.exitIP == nil {
+                updated.exitIP = vpn.exitIP
+            }
             let ciscoChanged = vpn.cisco != updated.cisco
             vpn = updated
+            syncConnectedSince()
             if statusFailure != nil { statusFailure = nil }
             if ciscoChanged { await refreshRules() }
         } catch {
@@ -493,8 +611,8 @@ final class AppModel {
         guard rulesReadID == request else { return }
         do {
             let updated = try result.decode(RulesListing.self)
-            rules = updated.rules
-            rulesFailure = nil
+            if rules != updated.rules { rules = updated.rules }
+            if rulesFailure != nil { rulesFailure = nil }
         } catch {
             rulesFailure = error.localizedDescription
         }
@@ -507,11 +625,52 @@ final class AppModel {
                 clearRouterData()
                 routerStart = status.startedAt
             }
-            router = status
-            totals = status.totals
+            if router != status { router = status }
+            if totals != status.totals { totals = status.totals }
             recordProbes(status.probes, at: Date())
         } catch {
             if router != nil { clearRouterData() }
+        }
+    }
+
+    private func refreshGuard() async {
+        guard !demo else { return }
+        let paths = self.paths
+        let snapshot = await Task.detached(priority: .utility) {
+            GuardInfo.read(paths)
+        }.value
+        if guardInfo != snapshot { guardInfo = snapshot }
+    }
+
+    func runGuardCheck() {
+        guard !demo else { return }
+        guard let port = guardInfo?.port else {
+            guardCheck = .failed(L.guardPortMissing)
+            return
+        }
+        guardCheck = .running
+        let started = Date()
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 12
+        config.connectionProxyDictionary = [
+            "HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": port,
+            "HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": port,
+        ]
+        let session = URLSession(configuration: config)
+        var request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/models")!)
+        request.timeoutInterval = 10
+        Task { [weak self] in
+            defer { session.finishTasksAndInvalidate() }
+            do {
+                let (_, response) = try await session.data(for: request)
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                self?.guardCheck = .open(code: code, ms: Date().timeIntervalSince(started) * 1000)
+            } catch {
+                let text = error.localizedDescription
+                self?.guardCheck = text.localizedCaseInsensitiveContains("proxy") || text.contains("403")
+                    ? .blocked : .failed(text)
+            }
         }
     }
 
@@ -528,7 +687,7 @@ final class AppModel {
     private func refreshDomains() async {
         guard let generation = router?.startedAt,
               let result = try? await client.domains(), router?.startedAt == generation else { return }
-        domains = result
+        if domains != result { domains = result }
     }
 
     private func stream() async {
@@ -540,6 +699,7 @@ final class AppModel {
                     let initial = try await client.connections(limit: 2000)
                     guard router?.startedAt == generation else { continue }
                     for row in initial { record(row, isNew: false) }
+                    if !paused && (destination == .live || rowsVisible.isEmpty) { syncRowsVisible() }
                     for try await event in events {
                         guard router?.startedAt == generation else { break }
                         consume(event)
@@ -557,7 +717,7 @@ final class AppModel {
         switch event {
         case .open(let row), .close(let row): record(row, isNew: true)
         case .tick(let tick):
-            totals = tick.totals
+            if totals != tick.totals { totals = tick.totals }
             for update in tick.openUpdates {
                 guard var row = rows[update.id], row.state == .open else { continue }
                 row.bytesUp = update.bytesUp
@@ -566,6 +726,7 @@ final class AppModel {
                 row.rateDown = update.rateDown
                 rows[row.id] = row
                 recentRates[row.id] = tick.at
+                rowsDirty = true
             }
             let cutoff = tick.at.addingTimeInterval(-3)
             let expired = recentRates.filter { $0.value <= cutoff }.map(\.key)
@@ -573,6 +734,11 @@ final class AppModel {
                 rows[id]?.rateDown = 0
                 rows[id]?.rateUp = 0
                 recentRates.removeValue(forKey: id)
+                rowsDirty = true
+            }
+
+            if rowsDirty && !paused && windowVisible && destination == .live {
+                syncRowsVisible()
             }
 
             var rates: [String: Double] = [:]
@@ -606,20 +772,22 @@ final class AppModel {
             unseen += 1
         }
         rows[row.id] = row
+        rowsDirty = true
         if row.state == .open && (row.rateDown > 0 || row.rateUp > 0) {
             recentRates[row.id] = Date()
         } else if row.state != .open {
             recentRates.removeValue(forKey: row.id)
         }
-        if rows.count > 5_000 {
-            let expired = rows.values.sorted { $0.id < $1.id }.prefix(rows.count - 4_900)
+        if rows.count > 2_500 {
+            let removeCount = rows.count - 2_000
+            let expiredIDs = rows.keys.sorted().prefix(removeCount)
             if paused {
-                let expiredIDs = Set(expired.map(\.id))
-                frozenRows.removeAll { expiredIDs.contains($0.id) }
+                let expiredSet = Set(expiredIDs)
+                frozenRows.removeAll { expiredSet.contains($0.id) }
             }
-            for entry in expired {
-                rows.removeValue(forKey: entry.id)
-                recentRates.removeValue(forKey: entry.id)
+            for id in expiredIDs {
+                rows.removeValue(forKey: id)
+                recentRates.removeValue(forKey: id)
             }
         }
     }
@@ -627,10 +795,13 @@ final class AppModel {
     private func clearRouterData() {
         routerStart = nil
         router = nil
+        guardCheck = .idle
         totals = RouterTotals()
         domains.removeAll()
         rows.removeAll()
+        rowsVisible.removeAll()
         frozenRows.removeAll()
+        rowsDirty = false
         unseen = 0
         recentRates.removeAll()
         routeRates.removeAll()
@@ -674,9 +845,13 @@ final class AppModel {
         exitTests = DemoData.exitTests
         vpn = DemoData.status
         router = DemoData.router(0, at: at)
+        guardInfo = GuardInfo(port: 53080,
+                              session: .init(generation: "demo", zone: "Europe/Amsterdam", ip: "198.51.100.20"),
+                              generation: "demo", lastSyncAt: at)
         totals = DemoData.totals(0)
         grafana = DemoData.grafana(0, at: at)
         hasToken = true
+        connectedSince = at.addingTimeInterval(-(32 * 60 + 26))
         domains = DemoData.domains(0, at: at, rules: rules)
         for (index, domain) in domains.enumerated() {
             let row = DemoData.connectionRow(id: domains.count - index, at: at.addingTimeInterval(Double(-index * 2)),
@@ -700,6 +875,7 @@ final class AppModel {
             }
         }
         recordProbes(router?.probes ?? [], at: at)
+        syncRowsVisible()
     }
 
     private func advanceDemo() {
@@ -734,6 +910,7 @@ final class AppModel {
                               rateUp: up, rateDown: down)
         }
         consume(.tick(Tick(at: now, totals: DemoData.totals(demoTick), openUpdates: updates)))
+        if !paused && rowsDirty { syncRowsVisible() }
     }
 
     func demoDecision(_ host: String) -> RouteDecision {
@@ -1056,4 +1233,115 @@ extension AppModel {
             exits.exits.removeAll { $0.subscription == id }
         }
     }
+
+    // MARK: - Domain Groups
+
+    private var groupsFile: URL { paths.stateDir.appendingPathComponent("groups.json") }
+
+    func addGroup(_ group: DomainGroup, toRule rule: Rule) {
+        let existing = Set(rule.domains + rule.hosts)
+        let additions = group.domains.filter { !existing.contains($0) }
+        guard !additions.isEmpty else { return }
+        editRules(["add-to", "--", rule.name, rule.route.rawValue] + additions)
+    }
+
+    func createGroup(name: String, symbol: String = "square.stack.3d.up", domains: [String] = []) -> DomainGroup {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let group = DomainGroup(
+            id: UUID().uuidString,
+            name: trimmed.isEmpty ? L.newGroup : trimmed,
+            symbol: symbol,
+            domains: Self.normalizedDomains(domains),
+            isBuiltIn: false
+        )
+        groups.append(group)
+        saveGroups()
+        return group
+    }
+
+    func updateGroup(_ group: DomainGroup) {
+        guard let index = groups.firstIndex(where: { $0.id == group.id }) else { return }
+        var copy = group
+        copy.domains = Self.normalizedDomains(group.domains)
+        groups[index] = copy
+        saveGroups()
+    }
+
+    func deleteGroup(id: String) {
+        groups.removeAll { $0.id == id && !$0.isBuiltIn }
+        saveGroups()
+    }
+
+    func resetBuiltInGroup(id: String) {
+        guard let preset = DomainGroup.builtInDefaults.first(where: { $0.id == id }),
+              let index = groups.firstIndex(where: { $0.id == id }) else { return }
+        groups[index] = preset
+        saveGroups()
+    }
+
+    private func loadGroups() {
+        guard let data = try? Data(contentsOf: groupsFile),
+              let saved = try? JSONDecoder().decode([DomainGroup].self, from: data),
+              !saved.isEmpty else {
+            groups = DomainGroup.builtInDefaults
+            return
+        }
+        var merged = saved
+        for preset in DomainGroup.builtInDefaults where !merged.contains(where: { $0.id == preset.id }) {
+            merged.insert(preset, at: 0)
+        }
+        groups = merged
+    }
+
+    private func saveGroups() {
+        guard !demo else { return }
+        do {
+            try FileManager.default.createDirectory(at: paths.stateDir, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(groups)
+            try data.write(to: groupsFile, options: .atomic)
+        } catch {
+            failure = error.localizedDescription
+        }
+    }
+
+    static func normalizedDomains(_ items: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in items {
+            let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !token.isEmpty, seen.insert(token).inserted else { continue }
+            result.append(token)
+        }
+        return result
+    }
+}
+
+struct DomainGroup: Identifiable, Codable, Equatable, Hashable {
+    let id: String
+    var name: String
+    var symbol: String
+    var domains: [String]
+    var isBuiltIn: Bool
+
+    static let claude = DomainGroup(
+        id: "claude",
+        name: "Claude",
+        symbol: "sparkles",
+        domains: ProtectionSettings.claudeDomains + ProtectionSettings.claudeHosts,
+        isBuiltIn: true
+    )
+
+    static let antigravity = DomainGroup(
+        id: "antigravity",
+        name: "Antigravity",
+        symbol: "cpu",
+        domains: ProtectionSettings.antigravityRouteDomains,
+        isBuiltIn: true
+    )
+
+    static let builtInDefaults: [DomainGroup] = [claude, antigravity]
+    static let availableSymbols = [
+        "sparkles", "cpu", "globe", "shield.lefthalf.filled",
+        "bolt.fill", "terminal", "play.rectangle.fill", "folder.fill",
+    ]
 }

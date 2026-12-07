@@ -1,5 +1,7 @@
+import Darwin
 import Foundation
 import GozarCore
+import Network
 import os
 
 private struct ByteCounts {
@@ -22,10 +24,45 @@ final class TrafficCounter: Sendable {
 
 // All mutable state is confined to queue.
 final class RouterState: @unchecked Sendable {
+    struct DialTicket {
+        let stat: ConnStat
+        let allowed: Bool
+        let cachedFailure: (reply: UInt8, error: String)?
+        let guarded: Bool
+        let wasGuardedDisconnectFallback: Bool
+        let session: ProtectionMonitor.Session?
+    }
+
+    private struct HostPort: Hashable {
+        let host: String
+        let port: Int
+    }
+
+    private struct DirectFailureEntry {
+        var consecutiveCount: Int
+        var lastFailNs: UInt64
+        var blockedUntilNs: UInt64
+        var nextNoticeNs: UInt64
+        var reply: UInt8
+        var error: String
+    }
+
+    private struct FastForwardState {
+        var guardEnabled = false
+        var protectionError = false
+        var revokedIDs: Set<Int> = []
+        var lastDisconnectCheckNs: UInt64 = 0
+        var guardedDisconnect = false
+    }
+
     private struct Active {
         var stat: ConnStat
         let traffic: TrafficCounter
         var lastSeen: Date
+        let session: ProtectionMonitor.Session?
+        let requiresProtection: Bool
+        let wasGuardedDisconnectFallback: Bool
+        let revoke: () -> Void
 
         func snapshot() -> ConnStat {
             let bytes = traffic.snapshot()
@@ -90,6 +127,13 @@ final class RouterState: @unchecked Sendable {
     private var probes: [ProbeStat] = []
     private var upstreamUp = false
     private var ciscoUp = false
+    private let protection: ProtectionMonitor
+    private var protectedRules: RuleEngine
+    private var guardEnabled = false
+    private var protectionError: String?
+    private let fastForward = OSAllocatedUnfairLock(initialState: FastForwardState())
+    private var directFailures: [HostPort: DirectFailureEntry] = [:]
+    private var recentFailedNotice: [HostPort: UInt64] = [:]
 
     var onEvent: ((RouterEvent) -> Void)?
 
@@ -99,9 +143,19 @@ final class RouterState: @unchecked Sendable {
         self.listenPort = listenPort
         self.upstreamPort = upstreamPort
         rules = try RuleEngine(rules: [])
+        protectedRules = try RuleEngine(rules: [])
+        protection = ProtectionMonitor(paths: store.paths, upstreamPort: upstreamPort)
     }
 
     func reload() {
+        do {
+            let settings = try ProtectionSettings.load(at: store.paths.protection)
+            protectedRules = try settings.initEngine()
+            guardEnabled = !settings.domains.isEmpty || !settings.hosts.isEmpty
+            protectionError = nil
+        } catch {
+            protectionError = error.localizedDescription
+        }
         do {
             rules = try RuleEngine(rules: store.loadRoutes().rules)
             rulesLoadedAt = Date()
@@ -110,31 +164,245 @@ final class RouterState: @unchecked Sendable {
             rulesError = error.localizedDescription
             RouterLog.logger.error("Could not reload routes")
         }
+        let guardOn = guardEnabled
+        let hasError = protectionError != nil
+        fastForward.withLock { state in
+            state.guardEnabled = guardOn
+            state.protectionError = hasError
+        }
+        directFailures.removeAll()
+        recentFailedNotice.removeAll()
+        revokeBlockedConnections()
     }
 
     func check(_ host: String) -> RouteCheck {
-        RouteCheck(decision: rules.decide(host, ciscoUp: ciscoUp), ciscoUp: ciscoUp)
+        if let rule = protectedMatch(host) {
+            return RouteCheck(decision: .init(route: .vpn, rule: rule.rule.name, pattern: rule.pattern), ciscoUp: ciscoUp)
+        }
+        let decision = rules.decide(host, ciscoUp: ciscoUp)
+        if guardEnabled && decision.route == .vpn && isGuardedDisconnectPresent() {
+            return RouteCheck(decision: .init(route: .direct, rule: decision.rule, pattern: decision.pattern), ciscoUp: ciscoUp)
+        }
+        return RouteCheck(decision: decision, ciscoUp: ciscoUp)
     }
 
-    func setCisco(_ up: Bool) { ciscoUp = up }
+    private func isGuardedDisconnectPresent() -> Bool {
+        var st = Darwin.stat()
+        return stat(store.paths.guardedDisconnect.path, &st) == 0
+    }
+
+    private func isGuardedDisconnectPresentFast() -> Bool {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let cached = fastForward.withLock { state -> Bool? in
+            if nowNs &- state.lastDisconnectCheckNs < 100_000_000 {
+                return state.guardedDisconnect
+            }
+            return nil
+        }
+        if let cached { return cached }
+        let present = isGuardedDisconnectPresent()
+        fastForward.withLock { state in
+            state.lastDisconnectCheckNs = nowNs
+            state.guardedDisconnect = present
+        }
+        return present
+    }
+
+    private func protectedMatch(_ host: String) -> (rule: Rule, pattern: String)? {
+        let name = host.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return protectedRules.match(name) ?? IPv6Address(name)?.asIPv4.flatMap {
+            protectedRules.match($0.debugDescription)
+        }
+    }
+
+    func setCisco(_ up: Bool) {
+        if ciscoUp != up {
+            ciscoUp = up
+            directFailures.removeAll()
+            recentFailedNotice.removeAll()
+        }
+    }
     func setUpstream(_ up: Bool) { upstreamUp = up }
     func setProbes(_ current: [ProbeStat]) { probes = current }
 
     func register(
-        _ destination: SocksWire.Destination, at acceptedAt: Date, traffic: TrafficCounter
-    ) -> ConnStat {
-        let decision = check(destination.host)
+        _ destination: SocksWire.Destination, at acceptedAt: Date, traffic: TrafficCounter,
+        requiresProtection: Bool, revoke: @escaping () -> Void
+    ) -> DialTicket {
+        let protectedHit = protectedMatch(destination.host)
+        let rawDecision = rules.decide(destination.host, ciscoUp: ciscoUp)
+        let guarded: Bool
+        let decision: RouteDecision
+        let wasFallback: Bool
+        if let protectedHit {
+            decision = RouteDecision(route: .vpn, rule: protectedHit.rule.name, pattern: protectedHit.pattern)
+            wasFallback = false
+            guarded = true
+        } else if requiresProtection {
+            if rawDecision.route == .vpn {
+                decision = RouteDecision(route: .vpn, rule: "Kill switch")
+                wasFallback = false
+                guarded = true
+            } else {
+                // Explicit direct/cisco routes (e.g. corporate *.company.example, Iranian sites)
+                // must bypass the VPN exit even on the guarded proxy, while still requiring
+                // an active verified guard session below.
+                decision = rawDecision
+                wasFallback = false
+                guarded = false
+            }
+        } else if guardEnabled && rawDecision.route == .vpn && isGuardedDisconnectPresent() {
+            decision = RouteDecision(route: .direct, rule: rawDecision.rule, pattern: rawDecision.pattern)
+            wasFallback = true
+            guarded = false
+        } else {
+            decision = rawDecision
+            wasFallback = false
+            guarded = false
+        }
+
         let stat = ConnStat(id: nextID, host: destination.host, port: Int(destination.port),
                             route: decision.route, rule: decision.rule, startedAt: acceptedAt)
         nextID += 1
-        active[stat.id] = Active(stat: stat, traffic: traffic, lastSeen: acceptedAt)
+        let requiresSession = guarded || requiresProtection
+        let session = requiresSession && guardEnabled ? protection.authorized() : nil
+        let allowed: Bool
+        if protectionError != nil {
+            allowed = false
+        } else if requiresSession {
+            allowed = guardEnabled && session != nil && (!guarded || decision.route == .vpn)
+        } else {
+            allowed = true
+        }
+
+        let keyHostPort = HostPort(host: destination.host, port: Int(destination.port))
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+
+        if allowed && decision.route == .direct,
+           var cached = directFailures[keyHostPort] {
+            if nowNs < cached.blockedUntilNs {
+                var failedStat = stat
+                failedStat.state = .failed
+                failedStat.error = cached.error
+                failedStat.endedAt = acceptedAt
+                totals.direct.connections += 1
+                totals.direct.failed += 1
+                closed[closedIndex] = failedStat
+                closedIndex = (closedIndex + 1) % closed.count
+                if nowNs >= cached.nextNoticeNs {
+                    cached.nextNoticeNs = nowNs &+ 10_000_000_000
+                    directFailures[keyHostPort] = cached
+                    log.connection(failedStat)
+                    onEvent?(.close(failedStat))
+                }
+                return DialTicket(
+                    stat: failedStat, allowed: true, cachedFailure: (cached.reply, cached.error),
+                    guarded: guarded, wasGuardedDisconnectFallback: wasFallback, session: session
+                )
+            }
+        }
+
+        active[stat.id] = Active(stat: stat, traffic: traffic, lastSeen: acceptedAt, session: session,
+                                 requiresProtection: guarded, wasGuardedDisconnectFallback: wasFallback, revoke: revoke)
         totals[keyPath: key(for: stat.route)].connections += 1
-        log.connection(stat)
-        return stat
+        let suppressingLog = decision.route == .direct && (directFailures[keyHostPort]?.consecutiveCount ?? 0) >= 2
+        if !suppressingLog {
+            log.connection(stat)
+        }
+        return DialTicket(
+            stat: stat, allowed: allowed, cachedFailure: nil,
+            guarded: guarded, wasGuardedDisconnectFallback: wasFallback, session: session
+        )
+    }
+
+    func recordDirectFailure(host: String, port: Int, reply: UInt8, error: String) {
+        let key = HostPort(host: host, port: port)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if var existing = directFailures[key] {
+            if nowNs &- existing.lastFailNs <= 5_000_000_000 {
+                existing.consecutiveCount += 1
+            } else {
+                existing.consecutiveCount = 1
+            }
+            existing.lastFailNs = nowNs
+            existing.reply = reply
+            existing.error = error
+            if existing.consecutiveCount >= 2 {
+                existing.blockedUntilNs = nowNs &+ 10_000_000_000
+                if existing.nextNoticeNs == 0 {
+                    existing.nextNoticeNs = nowNs &+ 10_000_000_000
+                }
+            } else {
+                existing.blockedUntilNs = 0
+            }
+            directFailures[key] = existing
+        } else {
+            directFailures[key] = DirectFailureEntry(
+                consecutiveCount: 1, lastFailNs: nowNs, blockedUntilNs: 0,
+                nextNoticeNs: 0, reply: reply, error: error
+            )
+            if directFailures.count > 256 {
+                directFailures = directFailures.filter { nowNs &- $0.value.lastFailNs < 30_000_000_000 }
+            }
+        }
+    }
+
+    func canForward(id: Int) -> Bool {
+        guard protectionError == nil, let entry = active[id] else { return false }
+        if entry.requiresProtection || protectedMatch(entry.stat.host) != nil {
+            return guardEnabled && entry.stat.route == .vpn && entry.session != nil && entry.session == protection.authorized()
+        }
+        if guardEnabled && entry.stat.route == .direct && check(entry.stat.host).route != .direct {
+            return false
+        }
+        return true
+    }
+
+    func canForwardFast(
+        id: Int, guarded: Bool, route: Route, wasGuardedDisconnectFallback: Bool,
+        session: ProtectionMonitor.Session?
+    ) -> Bool {
+        let snapshot = fastForward.withLock { state -> (ok: Bool, guardOn: Bool) in
+            if state.protectionError || state.revokedIDs.contains(id) {
+                return (false, state.guardEnabled)
+            }
+            return (true, state.guardEnabled)
+        }
+        guard snapshot.ok else { return false }
+        guard snapshot.guardOn else { return true }
+        if guarded {
+            guard route == .vpn, let session else { return false }
+            return protection.isAuthorizedFast(expected: session)
+        }
+        if wasGuardedDisconnectFallback && !isGuardedDisconnectPresentFast() {
+            return false
+        }
+        return true
+    }
+
+    private func revokeBlockedConnections() {
+        var revoked: [() -> Void] = []
+        var revokedIDs: [Int] = []
+        for (id, entry) in active where !canForward(id: id) {
+            revokedIDs.append(id)
+            revoked.append(entry.revoke)
+        }
+        if !revokedIDs.isEmpty {
+            let ids = revokedIDs
+            fastForward.withLock { state in
+                for id in ids { state.revokedIDs.insert(id) }
+            }
+            for fn in revoked { fn() }
+        }
     }
 
     func opened(id: Int, connectMs: Double) {
         guard var entry = active[id] else { return }
+        if entry.stat.route == .direct {
+            let key = HostPort(host: entry.stat.host, port: entry.stat.port)
+            directFailures.removeValue(forKey: key)
+            recentFailedNotice.removeValue(forKey: key)
+        }
         entry.stat.connectMs = connectMs
         entry.stat.state = .open
         entry.lastSeen = Date()
@@ -144,6 +412,7 @@ final class RouterState: @unchecked Sendable {
     }
 
     func finished(id: Int, error: String?) {
+        fastForward.withLock { _ = $0.revokedIDs.remove(id) }
         guard let entry = active.removeValue(forKey: id) else { return }
         var stat = entry.snapshot()
         let route = key(for: stat.route)
@@ -155,16 +424,31 @@ final class RouterState: @unchecked Sendable {
         stat.rateDown = 0
         totals[keyPath: route].bytesUp += stat.bytesUp
         totals[keyPath: route].bytesDown += stat.bytesDown
-        if error != nil {
-            totals[keyPath: route].failed += 1
-            log.connection(stat)
-        }
         closed[closedIndex] = stat
         closedIndex = (closedIndex + 1) % closed.count
-        onEvent?(.close(stat))
+
+        if error != nil {
+            totals[keyPath: route].failed += 1
+            let hp = HostPort(host: stat.host, port: stat.port)
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let inFailureBurst = stat.route == .direct && (directFailures[hp]?.consecutiveCount ?? 0) >= 2
+            let lastNotice = recentFailedNotice[hp] ?? 0
+            if !inFailureBurst || nowNs &- lastNotice >= 10_000_000_000 {
+                recentFailedNotice[hp] = nowNs
+                if recentFailedNotice.count > 256 {
+                    recentFailedNotice = recentFailedNotice.filter { nowNs &- $0.value < 30_000_000_000 }
+                }
+                log.connection(stat)
+                onEvent?(.close(stat))
+            }
+        } else {
+            onEvent?(.close(stat))
+        }
     }
 
     func tick() {
+        if guardEnabled { protection.tick(queue: queue) }
+        revokeBlockedConnections()
         let at = Date()
         let now = DispatchTime.now()
         let seconds = elapsedMilliseconds(since: samples.last!.time) / 1000
@@ -177,7 +461,10 @@ final class RouterState: @unchecked Sendable {
             current.rateUp = Double(sent) / seconds
             current.rateDown = Double(received) / seconds
             let changed = sent != 0 || received != 0
-            active[id] = Active(stat: current, traffic: entry.traffic, lastSeen: changed ? at : entry.lastSeen)
+            var updated = entry
+            updated.stat = current
+            if changed { updated.lastSeen = at }
+            active[id] = updated
             if current.state == .open, changed {
                 updates.append(OpenUpdate(id: id, bytesUp: current.bytesUp, bytesDown: current.bytesDown,
                                           rateUp: current.rateUp, rateDown: current.rateDown))
@@ -209,9 +496,9 @@ final class RouterState: @unchecked Sendable {
         }
         return RouterStatus(
             version: "1", startedAt: startedAt, listenPort: Int(listenPort), upstreamPort: Int(upstreamPort),
-            upstreamUp: upstreamUp, ciscoUp: ciscoUp, rulesLoadedAt: rulesLoadedAt, rulesError: rulesError,
+            upstreamUp: upstreamUp, ciscoUp: ciscoUp, rulesLoadedAt: rulesLoadedAt, rulesError: protectionError ?? rulesError,
             open: current.vpn.open + current.direct.open + current.cisco.open, total: nextID - 1,
-            totals: current, probes: probes
+            totals: current, probes: probes, protectionReady: guardEnabled ? protection.authorized() != nil : nil
         )
     }
 
@@ -232,8 +519,11 @@ final class RouterState: @unchecked Sendable {
             byDomain[domain, default: Domain(latest: stat, lastSeen: seen)].add(stat, seen: seen)
         }
         for entry in active.values { add(entry.snapshot(), seen: entry.lastSeen) }
-        for stat in recentClosed(limit: closed.count) {
-            if let endedAt = stat.endedAt, endedAt >= cutoff { add(stat, seen: endedAt) }
+        for offset in 0..<closed.count {
+            guard let stat = closed[(closedIndex - 1 - offset + closed.count) % closed.count] else { break }
+            guard let endedAt = stat.endedAt else { continue }
+            if endedAt < cutoff { break }
+            add(stat, seen: endedAt)
         }
         return byDomain.map { $0.value.snapshot($0.key) }.sorted {
             let left = $0.bytesUp + $0.bytesDown

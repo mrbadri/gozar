@@ -29,7 +29,8 @@ struct AddSiteSheet: View {
                 SheetHeading(L.addSite, symbol: "globe.badge.chevron.backward")
                 VStack(alignment: .leading, spacing: 7) {
                     Text(L.siteAddress).font(Theme.type(.callout, .semibold))
-                    TextEntry(title: L.siteAddress, text: $site, placeholder: "example.com", snapshot: app.snapshot)
+                    TextEntry(title: L.siteAddress, text: $site, placeholder: "example.com", snapshot: app.snapshot,
+                              icon: "globe", invalid: !siteText.isEmpty && command == nil)
                         .focused($focused)
                     feedback.frame(minHeight: 25, alignment: .leading)
                 }

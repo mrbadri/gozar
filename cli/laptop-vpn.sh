@@ -37,6 +37,7 @@ set -euo pipefail
 STATE="${LAPTOP_VPN_STATE:-${HOME}/.config/laptop-vpn}"
 export LAPTOP_VPN_STATE="$STATE"
 PIDFILE="$STATE/loop.pid"
+TUNNEL_HEALTH="$STATE/tunnel-health"
 LOG="$STATE/ssh.log"
 ROUTER_PIDFILE="$STATE/router.pid"
 ROUTER_LOG="$STATE/router.log"
@@ -66,6 +67,9 @@ if [[ -z "${XRAY_BIN:-}" && ! -x "$CLI_DIR/../xray/xray" && -x "$REPO_APP/.build
   export XRAY_BIN="$REPO_APP/.build/xray/xray"
 fi
 PY=/usr/bin/python3
+
+source "$CLI_DIR/laptop-vpn.d/timezone.sh"
+source "$CLI_DIR/laptop-vpn.d/protection.sh"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -141,6 +145,50 @@ socks_listening() {
   port_listening "$SOCKS_PORT"
 }
 
+# A just-killed ssh or router can hold its port for a moment while the socket
+# closes. Reconnects are frequent (vpn apply, watchdog restarts, sleep/wake),
+# so wait for the port instead of failing the whole connection on one probe.
+wait_port_free() {
+  local port="$1" tries="${2:-25}" i
+  for ((i = 0; i < tries; i++)); do
+    port_listening "$port" || return 0
+    sleep 0.2
+  done
+  ! port_listening "$port"
+}
+
+# A dead supervisor can leave its listener behind under launchd. Match both
+# the command and its state directory before stopping an orphan.
+release_stale_tunnel() {
+  local port="$1" pid parent cmd
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    read -r parent cmd < <(ps -ww -o ppid=,command= -p "$pid" 2>/dev/null) || continue
+    [[ "$parent" == 1 ]] || continue
+    case "$cmd" in
+      "ssh -N -D 127.0.0.1:$port "*|"/usr/bin/ssh -N -D 127.0.0.1:$port "*)
+        [[ "$cmd" == *" -o UserKnownHostsFile=$STATE/known_hosts "* ]] || continue
+        ;;
+      "vpn-router --state $STATE"|*"/vpn-router --state $STATE")
+        ;;
+      *)
+        continue
+        ;;
+    esac
+    kill "$pid" 2>/dev/null || true
+  done < <(lsof -nP -a -u "$(id -un)" -tiTCP@127.0.0.1:"$port" -sTCP:LISTEN 2>/dev/null || true)
+}
+
+# Wait for a transient holder, then clear our own orphaned ssh, then fail only
+# if some unrelated program still owns the port.
+claim_port() {
+  local port="$1" what="$2"
+  wait_port_free "$port" 25 && return 0
+  release_stale_tunnel "$port"
+  wait_port_free "$port" 25 && return 0
+  die "port ${port} is taken by something else (${what} in $CONNECTION)"
+}
+
 # ssh -vv names every destination a SOCKS client asks for; keep those (one
 # timestamped "→ host:port" line per connection), failures and ssh's own
 # messages, and drop the rest of the debug chatter.
@@ -152,6 +200,100 @@ log_filter() {
     elsif (!/^debug\d: /)                                { print "$t $_" }'
 }
 
+# vpn-router forwards protected hosts only while protection-session names the
+# current tunnel-generation and the exit IP still checks out. run_loop mints a
+# new generation on every reconnect, so without this step an automatic
+# reconnect leaves the guard on the previous generation: Claude, Antigravity
+# and every other protected host answer "Blocked by kill switch" until someone
+# runs `vpn apply` or `vpn timezone sync` by hand.
+#
+# Runs in the background for the life of one connection: wait for the new exit
+# to listen, then redo what `vpn timezone sync` does for this generation. The
+# router stays fail-closed the whole time; only the last atomic write of
+# protection-session opens it.
+reauthorize_guard() {
+  local generation=$1 i
+  for ((i = 0; i < 120; i++)); do
+    [[ "$(cat "$TUNNEL_GENERATION" 2>/dev/null)" == "$generation" ]] || return 0
+    port_listening "$TUNNEL_PORT" && break
+    sleep 0.5
+  done
+  port_listening "$TUNNEL_PORT" || return 0
+  protection_mode
+  [[ "$PROTECTION_MODE" == off ]] && return 0
+  for ((i = 0; i < 30; i++)); do
+    [[ "$(cat "$TUNNEL_GENERATION" 2>/dev/null)" == "$generation" ]] || return 0
+    if sync_exit_zone >/dev/null 2>&1; then
+      echo "--- $(date '+%F %T') guard sync: generation ${generation} verified" >>"$LOG"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "--- $(date '+%F %T') guard sync failed for ${generation} — kill switch stays closed; run: vpn apply" >>"$LOG"
+}
+
+# An SSH SOCKS proxy can keep the TCP/SSH session and its keepalives alive and
+# still stop forwarding (the remote egress wedges). Then every probe through
+# the tunnel fails, the guard stays closed, and Claude answers "Blocked by kill
+# switch" until someone restarts the connection by hand. Watch real forwarding
+# and reconnect instead.
+TUNNEL_WATCHDOG_INTERVAL="${TUNNEL_WATCHDOG_INTERVAL:-5}"
+TUNNEL_WATCHDOG_TIMEOUT="${TUNNEL_WATCHDOG_TIMEOUT:-8}"
+TUNNEL_WATCHDOG_FAILURES="${TUNNEL_WATCHDOG_FAILURES:-4}"
+
+tunnel_probe() {
+  local url="${TUNNEL_PROBE_URL:-https://api.ipify.org}"
+  if [[ -z "${TUNNEL_PROBE_URL:-}" ]] && (( $1 % 2 == 1 )); then
+    url=https://ipinfo.io/json
+  fi
+  /usr/bin/curl -qfsS --noproxy '' -m "$TUNNEL_WATCHDOG_TIMEOUT" --socks5-hostname \
+    "127.0.0.1:${TUNNEL_PORT}" "$url" >/dev/null 2>&1
+}
+
+stop_tunnel_child() {
+  local pid="$1" identity="$2" i
+  for ((i = 0; i <= 30; i++)); do
+    [[ -n "$identity" && "$(ps -p "$pid" -o ppid=,lstart= 2>/dev/null)" == "$identity" ]] || return 0
+    if ((i == 0)); then kill "$pid" 2>/dev/null || true; fi
+    if ((i < 30)); then sleep 0.1; fi
+  done
+  # SSH can remain stuck flushing a dead transport after TERM.
+  kill -KILL "$pid" 2>/dev/null || true
+}
+
+watch_tunnel() {
+  local pid=$1 generation=$2 identity failures=0 listening=0
+  identity=$(ps -p "$pid" -o ppid=,lstart=) || return 0
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "$TUNNEL_WATCHDOG_INTERVAL"
+    [[ "$(cat "$TUNNEL_GENERATION" 2>/dev/null)" == "$generation" ]] || return 0
+    if ((listening == 0)); then
+      port_listening "$TUNNEL_PORT" || continue
+      listening=1
+    fi
+    if tunnel_probe "$failures"; then
+      if ((failures >= 2)) && [[ "$(cat "$TUNNEL_GENERATION" 2>/dev/null)" == "$generation" ]]; then
+        rm -f "$TUNNEL_HEALTH" || true
+      fi
+      failures=0
+      continue
+    fi
+    [[ "$(cat "$TUNNEL_GENERATION" 2>/dev/null)" == "$generation" ]] || return 0
+    failures=$((failures + 1))
+    echo "--- $(date '+%F %T') tunnel watchdog: probe failed (${failures}/${TUNNEL_WATCHDOG_FAILURES})" >>"$LOG"
+    if ((failures == 2)); then
+      write_private_file "$TUNNEL_HEALTH" "$generation" stalled || true
+    fi
+    if ((failures >= TUNNEL_WATCHDOG_FAILURES)); then
+      [[ "$(ps -p "$pid" -o ppid=,lstart= 2>/dev/null)" == "$identity" ]] || return 0
+      write_private_file "$TUNNEL_HEALTH" "$generation" reconnecting || true
+      echo "--- $(date '+%F %T') tunnel watchdog: forwarding is dead — restarting the tunnel" >>"$LOG"
+      stop_tunnel_child "$pid" "$identity"
+      return 0
+    fi
+  done
+}
+
 # Reconnect loop, run in the background. Stops for good on errors a retry
 # can't fix (wrong password, changed host key). Reads connection.json once, at
 # start: `vpn apply` restarts it when that file changes.
@@ -160,8 +302,12 @@ run_loop() {
     run_xray_loop
     return
   fi
-  trap 'exit 0' TERM
+  local ssh_pid= ssh_identity= guard_sync_pid= watchdog_pid=
+  trap 'kill "$guard_sync_pid" "$watchdog_pid" 2>/dev/null || true; stop_tunnel_child "$ssh_pid" "$ssh_identity"; wait "$ssh_pid" 2>/dev/null || true; exit 0' TERM
   while :; do
+    new_tunnel_generation || return 1
+    local generation
+    generation=$(cat "$TUNNEL_GENERATION") || return 1
     [[ $(wc -c <"$LOG") -lt 20000000 ]] || : >"$LOG"
     echo "--- $(date '+%F %T') connecting" >>"$LOG"
     # `vpn try IP`: straight to that box as root with your own key, jumping
@@ -176,6 +322,8 @@ run_loop() {
       target=(-p "$PORT" -o PubkeyAuthentication=no -o PreferredAuthentications=password
               -o NumberOfPasswordPrompts=1 "${USER_NAME}@${HOST}")
     fi
+    reauthorize_guard "$generation" &
+    guard_sync_pid=$!
     SSH_ASKPASS="$STATE/askpass" SSH_ASKPASS_REQUIRE=force \
     ssh -N -D "127.0.0.1:${TUNNEL_PORT}" \
       -o ExitOnForwardFailure=yes \
@@ -185,7 +333,17 @@ run_loop() {
       -o Compression=no -o IPQoS=throughput \
       -o UserKnownHostsFile="$STATE/known_hosts" \
       -o StrictHostKeyChecking=accept-new -vv \
-      "${target[@]}" </dev/null 2>&1 | log_filter >>"$LOG" || true
+      "${target[@]}" </dev/null > >(log_filter >>"$LOG") 2>&1 &
+    ssh_pid=$!
+    ssh_identity=$(ps -p "$ssh_pid" -o ppid=,lstart= 2>/dev/null || true)
+    watch_tunnel "$ssh_pid" "$generation" &
+    watchdog_pid=$!
+    wait "$ssh_pid" || true
+    ssh_pid=
+    ssh_identity=
+    kill "$watchdog_pid" 2>/dev/null || true
+    kill "$guard_sync_pid" 2>/dev/null || true
+    rm -f "$TUNNEL_GENERATION"
     if tail -n 20 "$LOG" | grep -q 'REMOTE HOST IDENTIFICATION HAS CHANGED'; then
       echo "STOPPED: host key changed — run: vpn reset-hostkey" >>"$LOG"; break
     fi
@@ -197,14 +355,24 @@ run_loop() {
 }
 
 run_xray_loop() {
-  local child=
-  trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 0' TERM
+  local child= guard_sync_pid= watchdog_pid=
+  trap 'kill "$child" "$guard_sync_pid" "$watchdog_pid" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 0' TERM
   while :; do
+    new_tunnel_generation || return 1
+    local generation
+    generation=$(cat "$TUNNEL_GENERATION") || return 1
     [[ $(wc -c <"$LOG") -lt 20000000 ]] || : >"$LOG"
     echo "--- $(date '+%F %T') connecting" >>"$LOG"
+    reauthorize_guard "$generation" &
+    guard_sync_pid=$!
     "$XRAY_BIN" run -c "$XRAY_CONFIG" > >(log_filter >>"$LOG") 2>&1 &
     child=$!
+    watch_tunnel "$child" "$generation" &
+    watchdog_pid=$!
     wait "$child" || true
+    kill "$watchdog_pid" 2>/dev/null || true
+    kill "$guard_sync_pid" 2>/dev/null || true
+    rm -f "$TUNNEL_GENERATION"
     set -- "$@" "$SECONDS"
     if [[ $# == 5 ]]; then
       if (( SECONDS - $1 < 60 )); then
@@ -282,14 +450,16 @@ cisco_proxy() {
   cisco_connected || return 0
   local mode="$1"; shift
   if ! sudo -n true 2>/dev/null; then
+    local authorized=0
     if [[ -t 0 ]]; then
       say "Cisco VPN is connected: macOS needs your Mac password to update Cisco's proxy copy."
-      sudo -v || { say "warning: Cisco's proxy copy not updated"; return 0; }
+      if sudo -v; then authorized=1; fi
     elif [[ -n "${SUDO_ASKPASS:-}" ]]; then
-      sudo -A -v || { say "warning: Cisco's proxy copy not updated"; return 0; }
-    else
-      say "warning: Cisco VPN is connected and its proxy copy needs your Mac password — run 'vpn $mode' in a terminal"
-      [[ "$mode" == off ]] && say "         until then, browsing over Cisco still points at the closed proxy"
+      if sudo -A -v; then authorized=1; fi
+    fi
+    if [[ "$authorized" == 0 ]]; then
+      printf 'warning: Cisco proxy settings need administrator approval — run vpn %s in a terminal\n' "$mode" >&2
+      if [[ "${PROTECTION_MODE:-off}" == guard && "$mode" == on ]]; then return 1; fi
       return 0
     fi
   fi
@@ -302,7 +472,11 @@ cisco_proxy() {
     fi
     if [[ $# -gt 0 ]]; then printf 'd.add ExceptionsList *'; printf ' %s' "$@"; printf '\n'; fi
     printf 'set %s\n' "$CISCO_PROXIES"
-  } | sudo scutil || { say "warning: could not update Cisco's proxy copy"; return 0; }
+  } | sudo scutil || {
+    printf "warning: could not update Cisco's proxy copy\n" >&2
+    if [[ "${PROTECTION_MODE:-off}" == guard && "$mode" == on ]]; then return 1; fi
+    return 0
+  }
   say "Cisco VPN proxy copy: $mode"
 }
 
@@ -320,8 +494,15 @@ mark_applied() {
 
 proxy_on() {
   local s tmp
+  protection_mode
   if [[ -f "$SAVED" ]]; then    # already on: keep the saved originals, refresh the routes
-    cut -f1 "$SAVED" | while IFS= read -r s; do set_bypass "$s"; done
+    cut -f1 "$SAVED" | while IFS= read -r s; do
+      if [[ "${PROTECTION_MODE:-off}" == guard ]]; then
+        networksetup -setsocksfirewallproxy "$s" 127.0.0.1 "$SOCKS_PORT"
+        networksetup -setsocksfirewallproxystate "$s" on
+      fi
+      set_bypass "$s"
+    done
     cisco_proxy_on
     mark_applied
     say "routes applied ($(cisco_connected && echo "Cisco connected" || echo "no Cisco"))"
@@ -374,10 +555,22 @@ proxy_off() {
 }
 
 exit_ip() {
-  curl -s --max-time 10 --noproxy '' --socks5-hostname "127.0.0.1:${SOCKS_PORT}" https://api.ipify.org || true
+  curl -fsS --max-time 10 --noproxy '' --socks5-hostname "127.0.0.1:${1:-$SOCKS_PORT}" https://api.ipify.org 2>/dev/null || true
 }
 
 conn_hash() { LC_ALL=C shasum "$CONNECTION" | cut -d' ' -f1; }
+
+# True when protection-session names the current tunnel generation, i.e. when
+# vpn-router will forward protected hosts. A mismatch means the guard sits on a
+# generation the tunnel no longer has (usually right after a reconnect that
+# predates reauthorize_guard, or a stopped supervisor).
+guard_session_current() {
+  local generation
+  generation=$(cat "$TUNNEL_GENERATION" 2>/dev/null) || return 1
+  [[ -s "$PROTECTION_SESSION" ]] || return 1
+  [[ "$(head -n 1 "$PROTECTION_SESSION" 2>/dev/null)" == "$generation" ]]
+}
+
 exit_changed() {
   local applied
   applied=$(cat "$STATE/exit.applied" 2>/dev/null || printf '%s' relay)
@@ -394,18 +587,41 @@ wait_for_port() {
   port_listening "$port"
 }
 
-cmd_up() {
-  [[ -n "$EXIT_KIND" ]] || die "no active exit — run: vpn exits"
-  conf validate || die "fix the config first (vpn config / vpn config conn)"
-  if [[ "$ROUTER_ENABLED" == 1 ]]; then
+start_router() {
+  if ! router_running; then
     ROUTER_BIN="$CLI_DIR/../../MacOS/vpn-router"
     if [[ ! -x "$ROUTER_BIN" ]]; then
       ROUTER_BIN=$(command -v vpn-router || printf '%s' "$HOME/.local/bin/vpn-router")
     fi
     [[ -x "$ROUTER_BIN" ]] || die "router mode is on but vpn-router is not installed — run scripts/install.sh, or set router.enabled to false"
-    if ! router_running && socks_listening; then
-      die "port ${SOCKS_PORT} is taken by something else (local_socks_port in $CONNECTION)"
-    fi
+    claim_port "$SOCKS_PORT" local_socks_port
+    touch "$ROUTER_LOG"
+    run_router_loop </dev/null >>"$ROUTER_LOG" 2>&1 &
+    echo $! >"$ROUTER_PIDFILE"
+    conn_hash >"$ROUTER_CONFIG_HASH"
+    disown
+  fi
+  if ! wait_for_port "$SOCKS_PORT" "$ROUTER_PIDFILE"; then
+    tail -n 5 "$ROUTER_LOG" >&2
+    die "router did not start (log: $ROUTER_LOG)"
+  fi
+}
+
+cmd_up() {
+  protection_mode
+  if [[ "$PROTECTION_MODE" == guard && "$ROUTER_ENABLED" != 1 ]]; then
+    die 'kill switch requires router mode'
+  fi
+  if [[ "$PROTECTION_MODE" == guard && -f "$ROUTER_CONFIG_HASH" ]] && router_running &&
+     [[ "$(cat "$ROUTER_CONFIG_HASH")" != "$(conn_hash)" ]]; then
+    cmd_down reconnect >/dev/null
+  fi
+  rm -f "$PROTECTION_SESSION"
+  [[ -n "$EXIT_KIND" ]] || die "no active exit — run: vpn exits"
+  conf validate || die "fix the config first (vpn config / vpn config conn)"
+  if [[ "$PROTECTION_MODE" == guard ]]; then
+    start_router
+    proxy_on
   fi
   if [[ "$EXIT_KIND" == ssh ]]; then
     ensure_password
@@ -414,7 +630,7 @@ cmd_up() {
   if ! loop_running; then
     local port_key=local_socks_port
     [[ "$ROUTER_ENABLED" == 1 ]] && port_key=router.upstream_port
-    port_listening "$TUNNEL_PORT" && die "port ${TUNNEL_PORT} is taken by something else ($port_key in $CONNECTION)"
+    claim_port "$TUNNEL_PORT" "$port_key"
     if [[ "$EXIT_KIND" == xray ]]; then
       local env
       [[ -x "$XRAY_BIN" ]] || die "Xray is missing — build the app or set XRAY_BIN"
@@ -434,35 +650,35 @@ cmd_up() {
   if ! wait_for_port "$TUNNEL_PORT" "$PIDFILE"; then
     tail -n 5 "$LOG" >&2
     loop_running || die "tunnel stopped (log: $LOG)"
-    cmd_down >/dev/null
-    die "no connection after 30 s (log: $LOG)"
+    die "no connection after 30 s — retrying in the background (log: $LOG)"
   fi
   if [[ "$ROUTER_ENABLED" == 1 ]]; then
-    if ! router_running; then
-      touch "$ROUTER_LOG"
-      run_router_loop </dev/null >>"$ROUTER_LOG" 2>&1 &
-      echo $! >"$ROUTER_PIDFILE"
-      disown
-    fi
-    if ! wait_for_port "$SOCKS_PORT" "$ROUTER_PIDFILE"; then
-      tail -n 5 "$ROUTER_LOG" >&2
-      cmd_down >/dev/null
-      die "router did not start (log: $ROUTER_LOG)"
-    fi
+    start_router
   fi
   local ip=""
-  for _ in 1 2 3; do ip=$(exit_ip); [[ -z "$ip" ]] || break; done
+  for _ in 1 2 3; do ip=$(exit_ip "$TUNNEL_PORT"); [[ -z "$ip" ]] || break; done
   # A slow first answer is not a dead tunnel: keep it, just leave the proxy off.
   [[ -n "$ip" ]] || die "tunnel is up but nothing came back through it in 30 s — system proxy left as it was; try 'vpn on' again"
-  proxy_on
+  rm -f "$GUARDED_DISCONNECT"
+  if [[ "$PROTECTION_MODE" != guard ]]; then proxy_on; fi
+  if [[ "$PROTECTION_MODE" != off ]]; then sync_exit_zone; fi
   say "connected — exit IP ${ip}"
   say "terminal tools: export ALL_PROXY=socks5h://127.0.0.1:${SOCKS_PORT}"
 }
 
 cmd_down() {
-  local i
-  proxy_off
-  if router_running; then
+  local i keep_router=0
+  protection_mode
+  rm -f "$PROTECTION_SESSION" "$TUNNEL_GENERATION" "$TUNNEL_HEALTH"
+  if [[ "$PROTECTION_MODE" == guard ]]; then
+    if [[ "${1:-}" != reconnect ]]; then
+      keep_router=1
+      [[ "${1:-}" == reconnect-tunnel ]] || touch "$GUARDED_DISCONNECT"
+    fi
+  else
+    proxy_off
+  fi
+  if [[ "$keep_router" == 0 ]] && router_running; then
     kill "$(cat "$ROUTER_PIDFILE")" 2>/dev/null || true
   fi
   if loop_running; then
@@ -481,13 +697,21 @@ cmd_down() {
     done
   fi
   for ((i = 0; i < 20; i++)); do
-    if ! loop_running && ! router_running; then break; fi
+    if ! loop_running && { [[ "$keep_router" == 1 ]] || ! router_running; }; then break; fi
     sleep 0.1
   done
-  if loop_running || router_running; then
+  if loop_running || { [[ "$keep_router" == 0 ]] && router_running; }; then
     die 'a supervisor is still stopping — run: vpn off'
   fi
-  rm -f "$PIDFILE" "$ROUTER_PIDFILE" "$STATE/connection.applied" "$STATE/exit.applied"
+  rm -f "$PIDFILE" "$TUNNEL_GENERATION" "$STATE/connection.applied" "$STATE/exit.applied"
+  if [[ "$keep_router" == 1 ]]; then
+    start_router
+    proxy_on
+  else
+    rm -f "$ROUTER_PIDFILE" "$ROUTER_CONFIG_HASH"
+    if [[ "$PROTECTION_MODE" != guard ]]; then rm -f "$GUARDED_DISCONNECT"; fi
+  fi
+  case "${1:-}" in reconnect|reconnect-tunnel) ;; *) restore_zone ;; esac
   say "disconnected"
 }
 
@@ -503,13 +727,20 @@ cmd_status() {
   done
   if [[ "$json" == 1 ]]; then load_config --defaults; else load_config; fi
   local loop=0 socks=0 ip= proxy=0 cisco=0 cisco_copy= via= stopped= routing=0
-  local cisco_note= connection_note= exit_note= now=off cs
+  local cisco_note= connection_note= exit_note= protection_note= now=off cs
   loop_running && loop=1
   if socks_listening; then
     socks=1
-    [[ "$no_ip" == 1 ]] || ip=$(exit_ip)
+    if [[ "$no_ip" == 0 && "$loop" == 1 ]]; then ip=$(exit_ip); fi
   fi
-  [[ -f "$SAVED" ]] && proxy=1
+  if [[ -f "$SAVED" ]]; then
+    proxy=1
+    protection_mode
+    if [[ "$PROTECTION_MODE" == guard ]] && ! system_proxy_points_to_router; then
+      proxy=0
+      protection_note='macOS is not using the Gozar proxy — run: vpn apply'
+    fi
+  fi
   [[ -f "$VIA_FILE" ]] && via=$(cat "$VIA_FILE")
   cs=$(printf 'show %s\n' "$CISCO_PROXIES" | scutil 2>/dev/null || true)
   if [[ "$cs" == *'<dictionary>'* ]]; then
@@ -525,6 +756,10 @@ cmd_status() {
   if [[ "$loop" == 1 ]] && exit_changed; then
     exit_note="active exit changed since connecting — run: vpn apply"
   fi
+  protection_mode
+  if [[ "$PROTECTION_MODE" == guard && "$loop" == 1 ]] && ! guard_session_current; then
+    protection_note=${protection_note:-'Kill Switch session is stale — protected hosts are blocked; run: vpn on'}
+  fi
   [[ "$socks" == 1 ]] && router_running && routing=1
   if [[ "$ROUTER_ENABLED" == 1 && "$routing" == 0 ]]; then
     stopped=$(awk '/^--- .* router started/{stop=""} /^STOPPED/{stop=$0} END{if (stop) print stop}' "$ROUTER_LOG" 2>/dev/null || true)
@@ -533,7 +768,7 @@ cmd_status() {
   if [[ "$json" == 1 ]]; then
     /usr/bin/osascript -l JavaScript - \
       "$loop" "$socks" "$ip" "$proxy" "$cisco" "$cisco_copy" "$ROUTER_ENABLED" "$routing" "$CONTROL_PORT" \
-      "$via" "$stopped" "$cisco_note" "$connection_note" "$exit_note" <<'JS'
+      "$via" "$stopped" "$cisco_note" "$connection_note" "$exit_note" "$protection_note" <<'JS'
 function run(args) {
   const [loop, socks, ip, proxy, cisco, copy, enabled, running, port, via, stopped, ...notes] = args
   return JSON.stringify({
@@ -549,7 +784,7 @@ JS
   [[ -n "$via" ]] && say "exit: test box $via (vpn on = back to normal)"
   if [[ "$loop" == 1 ]]; then say "tunnel loop: running (pid $(cat "$PIDFILE"))"; else say "tunnel loop: stopped"; fi
   if [[ "$socks" == 0 ]]; then say "socks 127.0.0.1:${SOCKS_PORT}: down"
-  elif [[ "$no_ip" == 1 ]]; then say "socks 127.0.0.1:${SOCKS_PORT}: up"
+  elif [[ -z "$ip" ]]; then say "socks 127.0.0.1:${SOCKS_PORT}: up"
   else say "socks 127.0.0.1:${SOCKS_PORT}: up, exit IP $ip"; fi
   if [[ "$routing" == 1 ]]; then say "router: running on 127.0.0.1:${SOCKS_PORT}, control 127.0.0.1:${CONTROL_PORT}"
   else say "router: off"; fi
@@ -558,6 +793,7 @@ JS
   [[ -n "$cisco_note" ]] && say "note: $cisco_note"
   [[ -n "$connection_note" ]] && say "note: $connection_note"
   [[ -n "$exit_note" ]] && say "note: $exit_note"
+  [[ -n "$protection_note" ]] && say "note: $protection_note"
   [[ -n "$stopped" ]] && say "$stopped"
   return 0
 }
@@ -572,6 +808,17 @@ cmd_top() {
 # else just re-apply the routes.
 cmd_apply() {
   conf validate || die "nothing applied — fix the file and run: vpn apply"
+  protection_mode
+  if [[ "$PROTECTION_MODE" == guard && "$ROUTER_ENABLED" != 1 ]]; then die 'kill switch requires router mode'; fi
+  if [[ "$PROTECTION_MODE" == guard && -f "$GUARDED_DISCONNECT" ]] && ! loop_running; then
+    if [[ "$(cat "$ROUTER_CONFIG_HASH" 2>/dev/null || true)" != "$(conn_hash)" ]]; then
+      cmd_down reconnect >/dev/null
+      touch "$GUARDED_DISCONNECT"
+    fi
+    start_router
+    proxy_on
+    return
+  fi
   if { loop_running || [[ -f "$SAVED" ]]; } && { exit_changed || { [[ -f "$STATE/connection.applied" ]] &&
       [[ "$(conn_hash)" != "$(cat "$STATE/connection.applied")" ]]; }; }; then
     if exit_changed; then
@@ -580,7 +827,7 @@ cmd_apply() {
     else
       say "connection.json changed: reconnecting"
     fi
-    cmd_down >/dev/null
+    cmd_down reconnect >/dev/null
     load_config
     cmd_up
   elif [[ -f "$SAVED" ]]; then
@@ -639,8 +886,11 @@ vpn — VPN لپ‌تاپ با SSH یا Xray
       وصل می‌شه و proxy سیستم رو روشن می‌کنه. اگه قطع بشه خودش دوباره وصل می‌شه.
       برای سرور SSH، بار اول رمز رو می‌پرسه و توی Keychain نگه می‌داره (فقط توی ترمینال واقعی).
       اسم دیگه: vpn up
+  vpn reconnect
+      تونل را دوباره از همان خروجی وصل می‌کند. در حالت گارد، پراکسی محافظت‌شده فعال می‌ماند.
   vpn off
-      proxy هر کارت شبکه رو به همون حالتی که قبل از on بود برمی‌گردونه و قطع می‌کنه.
+      تونل رو قطع می‌کنه و منطقهٔ زمانی قبلی رو برمی‌گردونه.
+      اگر Kill Switch روشن باشه، فقط مقصدهای محافظت‌شده بسته می‌مونن. بقیه از شبکهٔ فعلی می‌رن.
       اسم دیگه: vpn down
   vpn
       وضعیت: تونل، IP خروجی، proxy سیستم، Cisco، و اینکه apply لازمه یا نه.
@@ -666,6 +916,10 @@ vpn — VPN لپ‌تاپ با SSH یا Xray
   vpn apply
       اگه فایل‌ها رو خودت جای دیگه عوض کردی: چک و اعمال.
       وقتی Cisco وصل یا قطع شد هم بزن تا سایت‌های cisco درست برن.
+  vpn protection show                 تنظیمات منطقهٔ زمانی و دامنه‌های محافظت‌شده
+  vpn protection set true DOMAIN…     همگام‌سازی و محافظت از دامنه‌ها
+  vpn timezone sync|restore           هماهنگی با IP خروجی یا بازگردانی تنظیم قبلی
+  vpn protected-run COMMAND…           اجرای دستور فقط از پراکسی محافظت‌شدهٔ HTTPS
   vpn routes
       همهٔ قانون‌ها و اینکه هر کدوم الان از کجا می‌ره. اسم‌های دیگه: vpn list، vpn ls
 
@@ -750,7 +1004,7 @@ EOF2
 cmd_try() {
   [[ -n "${1:-}" ]] || die "usage: vpn try <IP>   (back to normal: vpn on)"
   [[ "$EXIT_KIND" == ssh ]] || die "vpn try requires an active SSH exit"
-  [[ -f "$PIDFILE" ]] && cmd_down >/dev/null
+  [[ -f "$PIDFILE" ]] && cmd_down reconnect >/dev/null
   printf '%s\n' "$1" >"$VIA_FILE"
   say "exit: $1 (via relay)"
   cmd_up
@@ -860,10 +1114,25 @@ load_config
 
 case "${1:-status}" in
   on|up)
-    [[ -f "$VIA_FILE" ]] && { cmd_down >/dev/null; rm -f "$VIA_FILE"; say "exit: normal relay"; }
-    if { loop_running || [[ -f "$SAVED" ]]; } && exit_changed; then cmd_apply; else cmd_up; fi ;;
+    [[ -f "$VIA_FILE" ]] && { cmd_down reconnect >/dev/null; rm -f "$VIA_FILE"; say "exit: normal relay"; }
+    if loop_running && { exit_changed || { [[ -f "$STATE/connection.applied" ]] &&
+      [[ "$(conn_hash)" != "$(cat "$STATE/connection.applied")" ]]; }; }; then cmd_apply; else cmd_up; fi ;;
   try) cmd_try "${2:-}" ;;
   off|down) cmd_down ;;
+  reconnect)
+    conf validate || die 'fix the config first (vpn config / vpn config conn)'
+    cmd_down reconnect-tunnel >/dev/null
+    load_config
+    cmd_up ;;
+  protection) shift; cmd_protection "$@" ;;
+  protected-run) shift; cmd_protected_run "$@" ;;
+  timezone)
+    protection_mode
+    case "${2:-}" in
+      sync) [[ "$PROTECTION_MODE" != off ]] || die 'time zone sync is disabled'; sync_exit_zone ;;
+      restore) restore_zone ;;
+      *) die 'usage: vpn timezone sync | vpn timezone restore' ;;
+    esac ;;
   config|edit) cmd_config "${2:-routes}" ;;
   apply) cmd_apply ;;
   exits) shift; conf exits "$@" ;;
@@ -903,6 +1172,6 @@ case "${1:-status}" in
     security delete-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" >/dev/null && say "password removed" ;;
   reset-hostkey) rm -f "$STATE/known_hosts" && say "host key forgotten; run: vpn on" ;;
   *) say "unknown command: $1"
-     say "commands: on off config apply exits exit sub routes set unset check domains docs watch top try forget reset-hostkey completion — help: vpn help, guide: vpn docs"
+     say "commands: on off config apply exits exit sub routes set unset check domains protection timezone protected-run docs watch top try forget reset-hostkey completion — help: vpn help, guide: vpn docs"
      exit 1 ;;
 esac

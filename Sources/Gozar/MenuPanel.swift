@@ -29,6 +29,7 @@ struct MenuPanel: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var panelVisible = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -43,6 +44,20 @@ struct MenuPanel: View {
                             Technical(ip)
                         }
                         .font(Theme.type(.caption))
+                    }
+                    if let ready = app.router?.protectionReady {
+                        HStack(spacing: 5) {
+                            Image(systemName: ready ? "lock.shield.fill" : "lock.shield")
+                            Text(ready ? L.guardOpen : L.guardClosed)
+                            if let port = app.guardInfo?.port {
+                                Text("·").foregroundStyle(.tertiary)
+                                Text("پورت \(port)")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .font(Theme.type(.caption2))
+                        .foregroundStyle(ready ? Theme.good : Theme.failed)
+                        .accessibilityLabel(L.guardTitle + " · " + (ready ? L.guardOpen : L.guardClosed))
                     }
                 }
                 Spacer(minLength: 0)
@@ -81,6 +96,15 @@ struct MenuPanel: View {
         .frame(width: 320)
         .frame(height: app.snapshot ? 520 : nil)
         .background { WindowBackdrop() }
+        .environment(\.isWindowVisible, app.snapshot || panelVisible)
+        .onAppear {
+            panelVisible = true
+            app.updateMenuVisibility(true)
+        }
+        .onDisappear {
+            panelVisible = false
+            app.updateMenuVisibility(false)
+        }
     }
 
     private func showWindow() {
@@ -94,8 +118,6 @@ struct MenuPanel: View {
         VStack(alignment: .leading, spacing: 3) {
             Label(title, systemImage: symbol).font(Theme.type(.caption)).foregroundStyle(Theme.routeInk(route, in: colorScheme))
             Technical(Fmt.rate(reading), font: .system(size: 20, weight: .semibold, design: .rounded))
-                .contentTransition(.numericText())
-                .animation(reduceMotion ? nil : Theme.motion, value: reading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)

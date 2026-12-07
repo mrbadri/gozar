@@ -20,6 +20,13 @@ enum Snapshots {
                         try render(view, size: CGSize(width: 1280, height: 800), appearance: appearance,
                                    to: directory.appendingPathComponent("\(screen.rawValue)-\(style).png"))
                     }
+                    if appearance == .dark {
+                        for screen in Screen.allCases {
+                            try render(Workspace(app: app, previewScreen: screen),
+                                       size: CGSize(width: 410, height: 800), appearance: .dark,
+                                       to: directory.appendingPathComponent("\(screen.rawValue)-mobile-dark.png"))
+                        }
+                    }
                     try render(MenuPanel(app: app), size: CGSize(width: 320, height: 520), appearance: appearance,
                                to: directory.appendingPathComponent("menu-\(style).png"))
                     for step in SetupWizard.Step.allCases {
@@ -30,6 +37,10 @@ enum Snapshots {
                                to: directory.appendingPathComponent("add-site-\(style).png"))
                     try render(AddExitSheet(app: app), size: CGSize(width: 570, height: 430), appearance: appearance,
                                to: directory.appendingPathComponent("add-exit-\(style).png"))
+                    if appearance == .dark {
+                        try render(GroupsManagerSheet(app: app), size: CGSize(width: 560, height: 560), appearance: .dark,
+                                   to: directory.appendingPathComponent("groups-dark.png"))
+                    }
                 }
             }
             try result.get()

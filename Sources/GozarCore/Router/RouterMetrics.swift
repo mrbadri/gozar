@@ -5,12 +5,21 @@ public func registrableDomain(_ host: String) -> String {
     if host.contains(":") { return host }
     var ip = in_addr()
     if inet_pton(AF_INET, host, &ip) == 1 { return host }
-    let labels = host.lowercased().split(separator: ".")
+    let lower = host.lowercased()
+    let labels = lower.split(separator: ".")
     guard labels.count >= 2 else { return labels.first.map(String.init) ?? host }
     let suffix = labels[labels.count - 1].utf8
     let countryCode = suffix.count == 2 && suffix.allSatisfy { (97...122).contains($0) }
-    let categories: Set<Substring> = ["co", "com", "net", "org", "ac", "gov", "edu"]
-    let count = countryCode && categories.contains(labels[labels.count - 2]) ? 3 : 2
+    let isCategory: Bool
+    if countryCode {
+        switch labels[labels.count - 2] {
+        case "co", "com", "net", "org", "ac", "gov", "edu": isCategory = true
+        default: isCategory = false
+        }
+    } else {
+        isCategory = false
+    }
+    let count = isCategory ? 3 : 2
     return labels.suffix(count).joined(separator: ".")
 }
 

@@ -1,9 +1,12 @@
+import AppKit
 import Foundation
+import GozarCore
 import SwiftUI
 
 struct SettingsScreen: View {
     let app: AppModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isCompactWindow) private var compact
     @State private var draft: ConnectionDraft
     @State private var savedDraft: ConnectionDraft
     @State private var original: Data?
@@ -15,6 +18,10 @@ struct SettingsScreen: View {
     @State private var password = false
     @State private var confirmReset = false
     @State private var confirmForget = false
+    @State private var syncTimezone = false
+    @State private var protectedDomains = ""
+    @State private var savedProtection: ProtectionSettings?
+    @State private var protectionError: String?
 
     init(app: AppModel) {
         self.app = app
@@ -31,24 +38,42 @@ struct SettingsScreen: View {
         ScreenPage(screen: .settings) {
             Button(L.setup, systemImage: "wand.and.stars") { app.setupPresented = true }
                 .buttonStyle(GozarButtonStyle())
+                .compactIconOnly(compact)
+                .help(L.setup)
                 .accessibilityLabel(L.setup)
             Button(L.about, systemImage: "info.circle") { app.about = true }
                 .buttonStyle(GozarButtonStyle())
+                .compactIconOnly(compact)
+                .help(L.about)
                 .accessibilityLabel(L.about)
         } content: {
             PageScroll {
-                HStack(alignment: .top, spacing: Theme.gap) {
+                if compact {
                     VStack(spacing: Theme.gap) {
                         relayCard
                         routerCard
                         accessCard
-                    }
-                    .frame(maxWidth: .infinity)
-                    VStack(spacing: Theme.gap) {
+                        protectionCard
                         integrationCard
+                        mcpCard
                         startupCard
                     }
-                    .frame(maxWidth: .infinity)
+                } else {
+                    HStack(alignment: .top, spacing: Theme.gap) {
+                        VStack(spacing: Theme.gap) {
+                            relayCard
+                            routerCard
+                            accessCard
+                        }
+                        .frame(maxWidth: .infinity)
+                        VStack(spacing: Theme.gap) {
+                            protectionCard
+                            integrationCard
+                            mcpCard
+                            startupCard
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
                 }
             }
         }
@@ -65,6 +90,18 @@ struct SettingsScreen: View {
             } catch {
                 configError = error.localizedDescription
             }
+            do {
+                let settings = try app.loadProtection()
+                if savedProtection == nil || savedProtection?.domains == domainList && savedProtection?.syncTimezone == syncTimezone ||
+                    settings.domains == domainList && settings.syncTimezone == syncTimezone {
+                    syncTimezone = settings.syncTimezone
+                    protectedDomains = settings.domains.joined(separator: "\n")
+                }
+                savedProtection = settings
+                protectionError = nil
+            } catch {
+                protectionError = error.localizedDescription
+            }
         }
         .sheet(isPresented: $password) {
             SingleInputSheet(title: L.changePassword, initial: "", allowsEmpty: false, secure: true, submit: app.savePassword)
@@ -77,6 +114,127 @@ struct SettingsScreen: View {
             Button(L.forgetPassword, role: .destructive, action: app.forgetPassword).accessibilityLabel(L.forgetPassword)
             Button(L.cancel, role: .cancel) {}.accessibilityLabel(L.cancel)
         } message: { Text(L.confirmForget) }
+    }
+
+    private var protectionCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 11) {
+                SectionHeading(title: L.protection, symbol: "shield.lefthalf.filled") {
+                    if !domainList.isEmpty {
+                        Text(L.domainCount(domainList.count))
+                            .font(Theme.type(.caption, .semibold))
+                            .foregroundStyle(Theme.vpn)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Theme.vpn.opacity(0.14), in: Capsule())
+                    }
+                }
+                LabeledSwitch(title: L.syncTimezoneWithExit, isOn: $syncTimezone, snapshot: app.snapshot)
+                    .disabled(app.working || !domainList.isEmpty)
+
+                HStack {
+                    Text(L.addGroup).font(Theme.type(.callout, .semibold))
+                    Spacer(minLength: 4)
+                    Button(L.manageGroups, systemImage: "square.stack.3d.up") {
+                        app.groupsPresented = true
+                    }
+                    .buttonStyle(GozarButtonStyle())
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(app.groups) { group in
+                            let allIncluded = !group.domains.isEmpty && group.domains.allSatisfy(domainList.contains)
+                            Button {
+                                if allIncluded {
+                                    let removeSet = Set(group.domains)
+                                    protectedDomains = domainList.filter { !removeSet.contains($0) }.joined(separator: "\n")
+                                } else {
+                                    protectedDomains = (domainList + group.domains.filter { !domainList.contains($0) })
+                                        .joined(separator: "\n")
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: allIncluded ? "checkmark.circle.fill" : group.symbol)
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text(group.name)
+                                        .font(Theme.type(.caption, .semibold))
+                                    Text(verbatim: "\(group.domains.count)")
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundStyle(allIncluded ? .white.opacity(0.85) : .secondary)
+                                }
+                                .foregroundStyle(allIncluded ? .white : .primary)
+                                .padding(.horizontal, 11)
+                                .frame(height: 30)
+                                .background(
+                                    allIncluded ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.hex(0x18181F)),
+                                    in: Capsule()
+                                )
+                                .overlay {
+                                    Capsule().strokeBorder(allIncluded ? .white.opacity(0.22) : .white.opacity(0.09))
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(app.working || group.domains.isEmpty)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Text(L.protectedDomains).font(Theme.type(.callout, .semibold))
+                Group {
+                    if app.snapshot {
+                        Text(ProtectionSettings.claudeDomains.prefix(4).joined(separator: "\n"))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    } else {
+                        TextEditor(text: $protectedDomains).scrollContentBackground(.hidden)
+                    }
+                }
+                    .font(.system(.callout, design: .monospaced))
+                    .environment(\.layoutDirection, .leftToRight)
+                    .frame(minHeight: 88, maxHeight: 136)
+                    .padding(10)
+                    .background(Theme.hex(0x111116), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.10)).allowsHitTesting(false) }
+                    .accessibilityLabel(L.protectedDomains)
+                    .disabled(app.working)
+                    .onChange(of: protectedDomains) { _, _ in
+                        if !domainList.isEmpty { syncTimezone = true }
+                    }
+                Text(L.protectionHint).font(Theme.type(.caption)).foregroundStyle(.secondary)
+                if let protectionError {
+                    Text(protectionError).font(Theme.type(.caption)).foregroundStyle(.secondary)
+                } else if savedProtection?.domains.isEmpty == false {
+                    let ready = app.router?.protectionReady == true
+                    let label = !app.vpn.proxy ? L.protectionProxyInactive : ready ? L.protectionReady : L.protectionBlocked
+                    Label(label, systemImage: ready && app.vpn.proxy ? "shield.checkered" : "exclamationmark.shield")
+                        .font(Theme.type(.caption))
+                        .foregroundStyle(ready && app.vpn.proxy ? Theme.good : Theme.cisco)
+                }
+                HStack(spacing: 8) {
+                    Button(L.restoreTimezone, systemImage: "clock.arrow.circlepath", action: app.restoreTimezone)
+                        .compactIconOnly(compact)
+                        .help(L.restoreTimezone)
+                    Button(L.syncTimezoneNow, systemImage: "clock.badge.checkmark", action: app.syncTimezone)
+                        .compactIconOnly(compact)
+                        .help(L.syncTimezoneNow)
+                        .disabled(!app.vpn.loop || savedProtection?.syncTimezone != true)
+                    Spacer(minLength: 4)
+                    Button(L.save, systemImage: "checkmark") {
+                        app.saveProtection(syncTimezone: syncTimezone, domains: domainList)
+                    }
+                    .buttonStyle(GozarButtonStyle(prominent: true))
+                    .disabled(app.working || (savedProtection?.domains == domainList && savedProtection?.syncTimezone == syncTimezone))
+                }
+                .disabled(app.working)
+            }
+            .buttonStyle(GozarButtonStyle())
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var domainList: [String] {
+        protectedDomains.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "،" }).map(String.init)
     }
 
     private var relayCard: some View {
@@ -185,6 +343,50 @@ struct SettingsScreen: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private var mcpCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeading(L.mcpTitle, "point.3.connected.trianglepath.dotted")
+                Text(L.mcpHint).font(Theme.type(.caption)).foregroundStyle(.secondary)
+                FieldRow(title: L.mcpAddress) {
+                    HStack(spacing: 6) {
+                        Technical(AppResources.mcpServerPath, font: .caption)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 0)
+                        IconAction(title: L.mcpCopyAddress, symbol: "document.on.document") {
+                            copy(AppResources.mcpServerPath, L.mcpCopyAddress)
+                        }
+                    }
+                }
+                FieldRow(title: L.mcpCommand) {
+                    HStack(spacing: 6) {
+                        Technical(AppResources.mcpCommand, font: .caption)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 0)
+                        IconAction(title: L.mcpCopyCommand, symbol: "document.on.document") {
+                            copy(AppResources.mcpCommand, L.mcpCopyCommand)
+                        }
+                    }
+                }
+                Label(AppResources.mcpAvailable ? L.mcpReady : L.mcpMissing,
+                      systemImage: AppResources.mcpAvailable ? "checkmark.seal" : "exclamationmark.triangle")
+                    .font(Theme.type(.caption))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func copy(_ value: String, _ what: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        app.notify("\(what) — \(L.mcpCopied)")
     }
 
     private var startupCard: some View {

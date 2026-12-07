@@ -1,0 +1,48 @@
+#!/bin/sh
+# Restore the guarded `agy` wrapper after an Antigravity update replaces
+# ~/.local/bin/agy with a new binary.
+set -eu
+
+bin="$HOME/.local/bin/agy"
+real="$HOME/.local/bin/agy-real"
+template="$HOME/.local/guarded/agy-wrapper.sh"
+marker="GOZAR_GUARDED_AGY"
+lock="$HOME/.local/guarded/.agy-repair.lock"
+
+if [ ! -f "$template" ]; then
+    echo "missing wrapper template: $template" >&2
+    exit 1
+fi
+
+if [ -f "$bin" ] && grep -q "$marker" "$bin" 2>/dev/null; then
+    exit 0
+fi
+
+if ! mkdir "$lock" 2>/dev/null; then
+    exit 0
+fi
+trap 'rmdir "$lock" 2>/dev/null || true' EXIT INT TERM
+
+if [ -f "$bin" ] && grep -q "$marker" "$bin" 2>/dev/null; then
+    exit 0
+fi
+
+if [ -L "$bin" ]; then
+    target=$(readlink "$bin" || true)
+    if [ -n "$target" ] && [ "$target" != "$real" ] && [ -f "$target" ] &&
+       [ -x "$target" ] && [ -s "$target" ]; then
+        ln -sfn "$target" "$real"
+        rm -f "$bin"
+    else
+        rm -f "$bin"
+    fi
+elif [ -f "$bin" ] && [ -x "$bin" ] && [ -s "$bin" ]; then
+    mv -f "$bin" "$real"
+elif [ -e "$bin" ]; then
+    rm -f "$bin"
+fi
+
+tmp="$bin.tmp.$$"
+cp "$template" "$tmp"
+chmod 755 "$tmp"
+mv -f "$tmp" "$bin"

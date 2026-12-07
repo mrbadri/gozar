@@ -53,6 +53,21 @@ public struct RouterHTTPRequest: Equatable, Sendable {
         query.first { $0.name == name }?.value
     }
 
+    public static func connectDestination(_ head: Data) -> SocksWire.Destination? {
+        guard let end = head.range(of: Data([13, 10])),
+              let line = String(data: head[..<end.lowerBound], encoding: .ascii) else { return nil }
+        let request = line.split(separator: " ", omittingEmptySubsequences: false)
+        guard request.count == 3, request[0] == "CONNECT",
+              request[1].range(of: #"\A(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:.]+\]):[0-9]+\z"#, options: .regularExpression) != nil,
+              let url = URLComponents(string: "https://" + request[1]), let rawHost = url.host,
+              let number = url.port, let port = UInt16(exactly: number), port > 0 else { return nil }
+        var normalized = Data("CONNECT / \(request[2])".utf8)
+        normalized.append(head[end.lowerBound...])
+        guard let validated = Self(normalized), !validated.hasBody else { return nil }
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return SocksWire.Destination(host: host, port: port)
+    }
+
     public func isAuthorized(token: String) -> Bool {
         guard let header = authorization, let separator = header.firstIndex(of: " "),
               header[..<separator].lowercased() == "bearer" else { return false }
